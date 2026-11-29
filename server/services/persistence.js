@@ -5,7 +5,9 @@ import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const DB_FILE = path.join(__dirname, '..', 'data', 'emergency_db.json');
+const DB_FILE = process.env.VERCEL
+  ? '/tmp/emergency_db.json'
+  : path.join(__dirname, '..', 'data', 'emergency_db.json');
 
 export class EmergencyDatabase {
   constructor() {
