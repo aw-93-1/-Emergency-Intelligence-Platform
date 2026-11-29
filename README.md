@@ -375,7 +375,7 @@ The platform is engineered for seamless cloud hosting: **Frontend on Vercel** an
 
 ### 1. Clone the Repository
 ```bash
-git clone https://github.com/aw9103/-Emergency-Intelligence-Platform.git
+git clone https://github.com/aw-93-1/-Emergency-Intelligence-Platform.git
 cd -Emergency-Intelligence-Platform
 ```
 

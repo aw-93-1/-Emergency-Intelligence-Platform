@@ -232,7 +232,7 @@ app.get('/', (req, res) => {
     <a href="https://emergency-intelligence-platform-one.vercel.app/" class="btn" id="frontendLink">Launch Web Application (Frontend) →</a>
     
     <div class="sub">
-      GitHub: <a href="https://github.com/aw9103/-Emergency-Intelligence-Platform" target="_blank">aw9103/-Emergency-Intelligence-Platform</a>
+      GitHub: <a href="https://github.com/aw-93-1/-Emergency-Intelligence-Platform" target="_blank">aw-93-1/-Emergency-Intelligence-Platform</a>
     </div>
   </div>
 </body>
