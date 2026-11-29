@@ -29,6 +29,7 @@ interface NavbarProps {
 export const Navbar: React.FC<NavbarProps> = React.memo(({
   activeTab,
   onSelectTab,
+  onOpenCitizenModal,
   onOpenSitrepModal,
   onLockEoc
 }) => {
@@ -132,6 +133,18 @@ export const Navbar: React.FC<NavbarProps> = React.memo(({
               </span>
             )}
           </div>
+
+          {/* 1122 Operator Call Intake (+ SOS) */}
+          {onOpenCitizenModal && (
+            <button
+              onClick={onOpenCitizenModal}
+              className="flex items-center gap-1 bg-rose-600/20 hover:bg-rose-600/30 text-rose-300 border border-rose-500/40 hover:border-rose-400 px-1.5 sm:px-2 py-1 rounded-lg text-xs font-bold font-mono transition-all shrink-0"
+              title="Log Incoming 1122 Distress Call / Vision Triage"
+            >
+              <PlusCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+              <span className="hidden sm:inline">+ SOS</span>
+            </button>
+          )}
 
           {/* SITREP Executive Briefing Button */}
           {onOpenSitrepModal && (

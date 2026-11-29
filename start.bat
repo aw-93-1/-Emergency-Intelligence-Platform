@@ -1,16 +1,30 @@
 @echo off
 echo ========================================================
-echo   🚨 CrisisMap — Pakistan Emergency Intelligence EOC
+echo   CrisisMap Pakistan - Emergency Intelligence EOC
 echo ========================================================
 echo Cleaning up previous orphaned instances on ports 3001 and 5173...
 powershell -NoProfile -Command "Get-NetTCPConnection -LocalPort 3001, 5173 -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }"
 
-echo Starting Backend Server on http://localhost:3001 ...
-start "CrisisMap Backend (Port 3001)" cmd /k "cd server && node index.js"
+where node >nul 2>nul
+if %ERRORLEVEL% EQU 0 (
+  echo Launching CrisisMap using system Node.js...
+  node scripts/dev.js
+  goto :eof
+)
 
-echo Starting Frontend Web Dashboard on http://localhost:5173 ...
-start "CrisisMap Frontend (Port 5173)" cmd /k "cd client && npm.cmd run dev"
+if exist "%LOCALAPPDATA%\Programs\Microsoft VS Code\Code.exe" (
+  echo Launching CrisisMap using embedded Node runtime...
+  set ELECTRON_RUN_AS_NODE=1
+  "%LOCALAPPDATA%\Programs\Microsoft VS Code\Code.exe" scripts/dev.js
+  goto :eof
+)
 
-echo.
-echo CrisisMap is launching! Open http://localhost:5173 in your browser.
-echo ========================================================
+if exist "%LOCALAPPDATA%\Programs\antigravity\Antigravity.exe" (
+  echo Launching CrisisMap using Antigravity embedded Node runtime...
+  set ELECTRON_RUN_AS_NODE=1
+  "%LOCALAPPDATA%\Programs\antigravity\Antigravity.exe" scripts/dev.js
+  goto :eof
+)
+
+echo [ERROR] Could not locate Node.js runtime. Please install Node.js LTS from https://nodejs.org
+pause

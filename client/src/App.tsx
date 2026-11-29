@@ -9,6 +9,7 @@ import { EmergencyTicker } from './components/EmergencyTicker';
 import { CommanderQwenDrawer } from './components/CommanderQwenDrawer';
 import { QwenVisionInspector } from './components/QwenVisionInspector';
 import { SitrepModal } from './components/SitrepModal';
+import { CitizenReportModal } from './components/CitizenReportModal';
 import { CitizenSurvivalPortal } from './components/CitizenSurvivalPortal';
 import { CommanderAuthModal } from './components/CommanderAuthModal';
 import { RoleGateway } from './components/RoleGateway';
@@ -40,11 +41,14 @@ function DashboardContent({
     activeRegion,
     hospitals,
     reliefHubs,
+    roadBlocks,
+    hazardZones,
     dispatchedUnits,
     reports,
     weather,
     radar,
     intelLoading,
+    enableRadarLayer,
     setHighlightedCoords,
     calculateSafeRoute,
     reserveHospitalBed,
@@ -58,6 +62,7 @@ function DashboardContent({
   const [isSitrepOpen, setIsSitrepOpen] = useState(false);
   const [isQwenOpen, setIsQwenOpen] = useState(false);
   const [isVisionOpen, setIsVisionOpen] = useState(false);
+  const [isCitizenModalOpen, setIsCitizenModalOpen] = useState(false);
   const [routeOriginCoords, setRouteOriginCoords] = useState<[number, number] | undefined>(undefined);
 
   // Sync activeTab with URL hash so tabs can be opened in new windows/tabs
@@ -135,7 +140,7 @@ function DashboardContent({
     <div className="min-h-screen w-full bg-[#080d1a] text-slate-100 font-['Plus_Jakarta_Sans'] overflow-x-hidden pb-16 md:pb-0">
       {/* Live Emergency Broadcast Ticker */}
       <EmergencyTicker
-        onOpenCitizenModal={() => {}}
+        onOpenCitizenModal={() => setIsCitizenModalOpen(true)}
         onOpenSafeRoute={() => handleOpenSafeRoute()}
       />
 
@@ -145,6 +150,7 @@ function DashboardContent({
         onSelectTab={(tab) => setActiveTab(tab)}
         onOpenSafeRouteModal={() => handleOpenSafeRoute()}
         onOpenPriorityModal={() => setIsPriorityOpen(true)}
+        onOpenCitizenModal={() => setIsCitizenModalOpen(true)}
         onOpenSitrepModal={() => setIsSitrepOpen(true)}
         onLockEoc={onLockEoc}
       />
@@ -345,29 +351,39 @@ function DashboardContent({
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-            {/* River Gauges */}
+            {/* River Gauges (100% Dynamic per Active Pakistani Basin) */}
             <div className="bg-slate-950/90 border border-slate-800 rounded-2xl p-5 shadow-xl font-mono text-xs">
               <h3 className="font-bold text-sm text-white mb-3 flex items-center gap-2 font-['Plus_Jakarta_Sans']">
                 <Droplets className="w-4 h-4 text-cyan-400" />
-                <span>RIVER CATCHMENT SENSORS</span>
+                <span>RIVER CATCHMENT SENSORS — {activeRegion.name.toUpperCase()}</span>
               </h3>
               <div className="space-y-3">
                 <div className="bg-slate-900/80 p-3 rounded-xl border border-rose-900/40">
                   <div className="flex justify-between items-center">
-                    <span className="text-slate-200 font-bold">Nullah Lai @ Kattarian Bridge</span>
-                    <span className="text-rose-400 font-bold text-sm">22.4 ft</span>
+                    <span className="text-slate-200 font-bold">
+                      {activeRegion.riverBasin || 'Primary Basin'} @ {activeRegion.sensorName || 'Main Telemetry Gauge'}
+                    </span>
+                    <span className="text-rose-400 font-bold text-sm">{liveRiverLevel} ft</span>
                   </div>
                   <p className="text-[11px] text-rose-300/90 mt-1">
-                    Danger Level: 20.0 ft &bull; Discharge: 34,000 cusecs (Critical Surge)
+                    Danger Level: {(activeRegion.dangerLimitFeet || 20.0).toFixed(1)} ft &bull;{' '}
+                    {weather?.riverDischargeM3s !== undefined
+                      ? `Copernicus GloFAS Discharge: ${weather.riverDischargeM3s.toLocaleString()} m³/s`
+                      : `Precipitation: ${weather?.precipitation ?? 0} mm/h`}
                   </p>
                 </div>
                 <div className="bg-slate-900/80 p-3 rounded-xl border border-amber-900/40">
                   <div className="flex justify-between items-center">
-                    <span className="text-slate-200 font-bold">Nullah Lai @ Gawalmandi</span>
-                    <span className="text-amber-400 font-bold text-sm">19.2 ft</span>
+                    <span className="text-slate-200 font-bold">
+                      {hazardZones[0]?.name || `${activeRegion.riverBasin || 'Downstream'} Spillway Sector`}
+                    </span>
+                    <span className="text-amber-400 font-bold text-sm">
+                      {Math.max(1, Number(liveRiverLevel) - 1.6).toFixed(1)} ft
+                    </span>
                   </div>
                   <p className="text-[11px] text-amber-300/90 mt-1">
-                    Danger Level: 18.0 ft &bull; Embankment water overtopping road
+                    {hazardZones[0]?.description ||
+                      `Downstream embankment watch (${(activeRegion.dangerLimitFeet ? activeRegion.dangerLimitFeet - 2 : 18).toFixed(1)} ft threshold)`}
                   </p>
                 </div>
               </div>
@@ -588,11 +604,14 @@ function DashboardContent({
 
                   <div className="mt-3 pt-3 border-t border-slate-900 font-mono text-xs">
                     <button
-                      onClick={() => setActiveTab('sensors')}
+                      onClick={() => {
+                        enableRadarLayer();
+                        scrollToMap();
+                      }}
                       className="w-full py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-bold flex items-center justify-center gap-1.5 transition-all shadow-md hover:shadow-lg"
                     >
                       <Droplets className="w-3.5 h-3.5" />
-                      <span>Inspect Hydrology Radar</span>
+                      <span>Inspect Doppler Radar on Map</span>
                     </button>
                   </div>
                 </div>
@@ -605,14 +624,14 @@ function DashboardContent({
                         <Navigation className="w-4 h-4" />
                       </div>
                       <span className="text-xs font-mono font-bold px-2 py-0.5 rounded border bg-emerald-950 text-emerald-300 border-emerald-800">
-                        94% RISK CUT
+                        POLYGON SAFE
                       </span>
                     </div>
                     <h3 className="font-black text-base text-white mb-1.5 group-hover:text-emerald-300 transition-colors">
                       Safe Evacuation Route
                     </h3>
-                    <p className="text-sm text-slate-400 leading-relaxed">
-                      Bypass submerged Faizabad corridor via elevated 9th Ave flyover to PIMS.
+                    <p className="text-sm text-slate-400 leading-relaxed line-clamp-2">
+                      Bypass {roadBlocks[0]?.roadName || 'inundated corridors'} ({roadBlocks[0]?.detourRecommended || 'elevated detour'}) to {hospitals.find(h => h.capacity < 85)?.name || 'nearest ER'}.
                     </p>
                   </div>
 
@@ -657,7 +676,7 @@ function DashboardContent({
                   </div>
                 </div>
 
-                {/* Card 4: Qwen-VL Aerial Drone Damage AI */}
+                {/* Card 4: Gemini Aerial Drone Damage */}
                 <div className="bg-slate-950/90 border border-slate-800 hover:border-rose-500/50 rounded-2xl p-4 transition-all shadow-xl flex flex-col justify-between group">
                   <div>
                     <div className="flex items-center justify-between mb-3">
@@ -666,14 +685,14 @@ function DashboardContent({
                       </div>
                       <span className="text-xs font-mono font-bold px-2 py-0.5 rounded border bg-rose-950 text-rose-300 border-rose-800 flex items-center gap-1">
                         <Sparkles className="w-3 h-3 text-rose-400" />
-                        MULTIMODAL AI
+                        GEMINI VISION
                       </span>
                     </div>
                     <h3 className="font-black text-base text-white mb-1.5 group-hover:text-rose-300 transition-colors">
-                      Qwen-VL Drone Vision AI
+                      Gemini Drone Vision
                     </h3>
                     <p className="text-sm text-slate-400 leading-relaxed">
-                      Computer vision aerial damage grading with localized hazard bounding boxes.
+                      Aerial flood damage grading with localized hazard bounding boxes.
                     </p>
                   </div>
 
@@ -683,7 +702,7 @@ function DashboardContent({
                       className="w-full py-2 rounded-lg bg-gradient-to-r from-rose-700 to-red-600 hover:from-rose-600 hover:to-red-500 text-white font-bold flex items-center justify-center gap-1.5 transition-all shadow-md hover:shadow-lg"
                     >
                       <Eye className="w-3.5 h-3.5 text-white" />
-                      <span>Launch Drone Vision AI</span>
+                      <span>Launch Drone Vision</span>
                     </button>
                   </div>
                 </div>
@@ -857,36 +876,33 @@ function DashboardContent({
         onClose={() => setIsSitrepOpen(false)}
       />
 
-      {/* Floating Dual AI Copilot Triggers (Hidden when any modal is open to avoid blocking actions) */}
+      {/* Floating Dual Copilot Triggers (Hidden when any modal is open to avoid blocking actions) */}
       {!isSafeRouteOpen && !isPriorityOpen && !isSitrepOpen && !isVisionOpen && !isQwenOpen && (
         <div className="fixed bottom-5 right-5 z-30 flex items-center gap-2.5">
-          {/* Qwen-VL Vision Intelligence Trigger */}
+          {/* Gemini Vision Trigger */}
           <button
             onClick={() => setIsVisionOpen(true)}
             className="flex items-center gap-2 px-3.5 py-2.5 rounded-2xl bg-gradient-to-r from-cyan-600 via-teal-600 to-cyan-700 hover:from-cyan-500 hover:to-teal-500 text-white font-mono text-xs font-black tracking-wide shadow-xl hover:shadow-2xl border border-cyan-400/40 transition-all hover:scale-105 active:scale-95 group"
-            title="Open Qwen-VL Vision Multimodal Damage Assessment Engine"
+            title="Open Gemini Vision Damage Assessment"
           >
             <div className="w-5 h-5 rounded-lg bg-black/40 flex items-center justify-center border border-white/20">
               <Eye className="w-3.5 h-3.5 text-cyan-300 animate-pulse" />
             </div>
-            <span className="hidden sm:inline">QWEN-VL VISION</span>
+            <span className="hidden sm:inline">GEMINI VISION</span>
             <span className="sm:hidden">VISION</span>
-            <span className="text-[9px] bg-black/40 px-1.5 py-0.5 rounded border border-white/20 text-cyan-200 font-bold">
-              72B
-            </span>
           </button>
 
-          {/* Floating Commander Qwen AI Copilot Trigger */}
+          {/* Floating Commander Gemini Trigger */}
           <button
             onClick={() => setIsQwenOpen(true)}
             className="flex items-center gap-2.5 px-4 py-2.5 rounded-2xl bg-gradient-to-r from-red-700 via-rose-700 to-red-800 hover:from-red-600 hover:to-rose-600 text-white font-mono text-xs font-black tracking-wide shadow-xl hover:shadow-2xl border border-red-500/40 transition-all hover:scale-105 active:scale-95 group"
-            title="Open Commander Qwen EOC AI Copilot"
+            title="Open Commander Gemini"
           >
             <div className="w-5 h-5 rounded-lg bg-black/40 flex items-center justify-center border border-white/20">
               <Bot className="w-3.5 h-3.5 text-rose-300 animate-pulse" />
             </div>
-            <span className="hidden sm:inline">COMMANDER QWEN (AI COPILOT)</span>
-            <span className="sm:hidden">QWEN AI</span>
+            <span className="hidden sm:inline">COMMANDER GEMINI</span>
+            <span className="sm:hidden">GEMINI</span>
             <span className="relative flex h-2 w-2">
               <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
               <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
@@ -909,8 +925,14 @@ function DashboardContent({
         onClose={() => setIsQwenOpen(false)}
         onOpenSafeRouteModal={() => setIsSafeRouteOpen(true)}
         onOpenPriorityModal={() => setIsPriorityOpen(true)}
-        onOpenCitizenModal={() => {}}
+        onOpenCitizenModal={() => setIsCitizenModalOpen(true)}
         onOpenSitrepModal={() => setIsSitrepOpen(true)}
+      />
+
+      {/* 1122 Operator SOS Intake Modal */}
+      <CitizenReportModal
+        isOpen={isCitizenModalOpen}
+        onClose={() => setIsCitizenModalOpen(false)}
       />
 
       {/* Floating Hospital Bed Reservation Confirmation Toast */}

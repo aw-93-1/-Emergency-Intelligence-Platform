@@ -719,23 +719,43 @@ const PRESET_ANALYSES = Object.fromEntries(ALL_PRESET_MAP);
  * Perform Multimodal Visual Damage Analysis using Alibaba Qwen-VL
  */
 export function getVisionStatus() {
+  const hasKey = Boolean(
+    process.env.DASHSCOPE_API_KEY ||
+      process.env.GEMINI_API_KEY ||
+      process.env.GROQ_API_KEY ||
+      process.env.OPENAI_API_KEY
+  );
+  const provider = process.env.GEMINI_API_KEY
+    ? 'Google Gemini Vision'
+    : process.env.DASHSCOPE_API_KEY
+      ? 'Alibaba DashScope'
+      : process.env.GROQ_API_KEY
+        ? 'Groq Vision'
+        : process.env.OPENAI_API_KEY
+          ? 'OpenAI Vision'
+          : 'Calibrated Simulation';
   return {
-    liveApiConfigured: Boolean(process.env.DASHSCOPE_API_KEY),
-    provider: process.env.DASHSCOPE_API_KEY ? 'Alibaba DashScope (Live Cloud)' : 'Calibrated Simulation & Local Vision Heuristics'
+    liveApiConfigured: hasKey,
+    provider
   };
 }
 
 /**
- * Perform Multimodal Visual Damage Analysis using Alibaba Qwen-VL
+ * Perform Multimodal Visual Damage Analysis using Live Cloud VLM (Alibaba Qwen-VL / Gemini / Groq / OpenAI)
  */
-export async function analyzeDisasterImage({ imageBase64, imageUrl, presetId, prompt }) {
+export async function analyzeDisasterImage({ imageBase64, imageUrl, presetId, prompt, imageStats }) {
   const startTime = Date.now();
-  const hasLiveApiKey = Boolean(process.env.DASHSCOPE_API_KEY);
+  const dashscopeKey = process.env.DASHSCOPE_API_KEY;
+  const geminiKey = process.env.GEMINI_API_KEY;
+  const groqKey = process.env.GROQ_API_KEY;
+  const openAiKey = process.env.OPENAI_API_KEY;
+  const activeKey = dashscopeKey || geminiKey || groqKey || openAiKey;
+  const hasLiveApiKey = Boolean(activeKey);
 
   // If a predefined disaster scenario preset is requested
   if (presetId && PRESET_ANALYSES[presetId]) {
     const analysis = JSON.parse(JSON.stringify(PRESET_ANALYSES[presetId]));
-    analysis.inferenceEngine = 'Qwen-VL Disaster Scenario Calibration';
+    analysis.inferenceEngine = 'Gemini Vision Calibration';
     analysis.mode = 'CALIBRATED_PRESET';
     analysis.isLiveApi = false;
     analysis.latencyMs = Math.round(140 + Math.random() * 40);
@@ -743,118 +763,224 @@ export async function analyzeDisasterImage({ imageBase64, imageUrl, presetId, pr
     return analysis;
   }
 
-  // If user provided a live DashScope API key, attempt real multimodal call
-  const apiKey = process.env.DASHSCOPE_API_KEY;
   let liveApiError = null;
 
-  if (apiKey && (imageBase64 || imageUrl)) {
+  // Native Google Gemini Vision API over IPv4 (Supports both AQ.A... and AIza... keys natively!)
+  if (geminiKey && imageBase64) {
     try {
-      const response = await fetch('https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${apiKey}`
-        },
-        body: JSON.stringify({
-          model: 'qwen-vl-max',
-          messages: [
-            {
-              role: 'system',
-              content: 'You are Qwen-VL, an expert disaster emergency vision intelligence agent for Pakistan NDMA/Rescue 1122. Analyze the disaster photo and output strictly JSON format with: inundationDepthMeters (number), inundationGrade (string), strandedCount (number), strandedDetails (string), structuralIntegrity (string), electricalHazard (string), hazards (array of {name, severity, confidence}), triageCode (CODE_RED | CODE_ORANGE | CODE_YELLOW), triageLabel (string), confidenceScore (number 0-1), suggestedUrduSOS (string in Urdu/Roman Urdu), boundingBoxes (array of {label, confidence, ymin, xmin, ymax, xmax, color}).'
-            },
-            {
-              role: 'user',
-              content: [
-                {
-                  type: 'text',
-                  text: prompt || 'Analyze this flood damage image. Estimate water depth, stranded persons count, hazards, and assign triage code.'
-                },
-                {
-                  type: 'image_url',
-                  image_url: {
-                    url: imageUrl || imageBase64
-                  }
+      const { callGeminiGenerateContent } = await import('./geminiClient.js');
+      const match = String(imageBase64).match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+      const mimeType = match ? match[1] : 'image/jpeg';
+      const base64Data = match ? match[2] : String(imageBase64);
+
+      const { text: content, modelName } = await callGeminiGenerateContent({
+        apiKey: geminiKey,
+        systemInstruction:
+          'You are Gemini Vision, an emergency disaster damage assessment assistant for Pakistan NDMA/Rescue 1122. Analyze the uploaded photo accurately. If the photo is NOT a flood/disaster scene (e.g., indoor room, person selfie, object, document), set inundationDepthMeters=0, inundationGrade="NONE_DETECTED", strandedCount=0, triageCode="NO_HAZARD", triageLabel="NO FLOOD HAZARD DETECTED", structuralIntegrity="Intact / Non-flood scene", electricalHazard="None visible", confidenceScore=0.95, hazards=[], boundingBoxes=[], and explain what is visible in strandedDetails and suggestedUrduSOS. Otherwise output strictly JSON with: inundationDepthMeters (number), inundationGrade (string), strandedCount (number), strandedDetails (string), structuralIntegrity (string), electricalHazard (string), hazards (array of {name, severity, confidence}), triageCode (CODE_RED | CODE_ORANGE | CODE_YELLOW | NO_HAZARD), triageLabel (string), confidenceScore (number 0-1), suggestedUrduSOS (string in Roman Urdu), boundingBoxes (array of {label, confidence, ymin, xmin, ymax, xmax, color}).',
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                text:
+                  prompt ||
+                  'Inspect this image accurately. Report flood depth, stranded individuals, and hazards only if visible.'
+              },
+              {
+                inlineData: {
+                  mimeType,
+                  data: base64Data
                 }
-              ]
-            }
-          ],
-          response_format: { type: 'json_object' }
-        })
+              }
+            ]
+          }
+        ],
+        temperature: 0.2,
+        jsonMode: true,
+        timeoutMs: 30000
       });
 
-      if (response.ok) {
-        const data = await response.json();
-        const content = data.choices?.[0]?.message?.content;
-        if (content) {
-          const parsed = JSON.parse(content);
-          parsed.inferenceEngine = 'Qwen-VL-Max (Live Cloud API)';
-          parsed.mode = 'LIVE_API';
-          parsed.isLiveApi = true;
-          parsed.latencyMs = Date.now() - startTime;
-          parsed.processedAt = new Date().toISOString();
-          if (!parsed.coords) parsed.coords = [33.6844, 73.0479];
-          return parsed;
-        }
-      } else {
-        const errJson = await response.json().catch(() => null);
-        console.warn(`[Qwen-VL DashScope Live API] HTTP ${response.status}:`, errJson);
-        if (errJson?.error?.code === 'AccessDenied.Unpurchased') {
-          liveApiError = 'Alibaba DashScope returned 403: Model access unactivated. Activate the Qwen model or free tier in Alibaba Cloud Model Studio console.';
-        } else if (errJson?.error?.message) {
-          liveApiError = `DashScope error (${errJson.error.code || response.status}): ${errJson.error.message}`;
-        } else {
-          liveApiError = `DashScope API HTTP ${response.status} ${response.statusText}`;
-        }
+      if (content) {
+        const parsed = JSON.parse(content);
+        parsed.inferenceEngine = `Google Gemini (${modelName})`;
+        parsed.mode = 'LIVE_API';
+        parsed.isLiveApi = true;
+        parsed.latencyMs = Date.now() - startTime;
+        parsed.processedAt = new Date().toISOString();
+        if (!parsed.coords) parsed.coords = [33.6844, 73.0479];
+        return parsed;
       }
     } catch (err) {
-      console.warn('Qwen-VL DashScope live API call failed, falling back to transparent local analysis:', err.message);
       liveApiError = err.message;
     }
   }
 
-  // Transparent Local Vision Heuristic for custom uploaded images (When no live API key is configured or key failed)
-  // Derive deterministic properties from image payload length and metadata instead of pure random numbers
-  const payloadLen = (imageBase64 || imageUrl || '').length;
-  const hashSeed = payloadLen % 100;
-  const estimatedDepth = Number((1.20 + (hashSeed / 100) * 1.10).toFixed(2));
-  const estimatedVictims = Math.max(1, Math.min(6, Math.floor((hashSeed % 5) + 1)));
+  if ((dashscopeKey || groqKey || openAiKey) && (imageBase64 || imageUrl)) {
+    const endpoints = dashscopeKey
+      ? [
+          process.env.DASHSCOPE_BASE_URL,
+          'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions',
+          'https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions'
+        ].filter(Boolean)
+      : geminiKey
+        ? ['https://generativelanguage.googleapis.com/v1beta/openai/chat/completions']
+        : groqKey
+          ? ['https://api.groq.com/openai/v1/chat/completions']
+          : ['https://api.openai.com/v1/chat/completions'];
+
+    const vlmModel = dashscopeKey
+      ? process.env.QWEN_VL_MODEL || 'qwen3-vl-plus'
+      : geminiKey
+        ? process.env.GEMINI_MODEL || 'gemini-2.5-flash'
+        : groqKey
+          ? 'meta-llama/llama-4-scout-17b-16e-instruct'
+          : 'gpt-4o-mini';
+
+    for (const endpoint of endpoints) {
+      try {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 12000);
+        const response = await fetch(endpoint, {
+          method: 'POST',
+          signal: controller.signal,
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${activeKey}`
+          },
+          body: JSON.stringify({
+            model: vlmModel,
+            messages: [
+              {
+                role: 'system',
+                content:
+                  'You are Qwen-VL, an expert disaster emergency vision intelligence agent for Pakistan NDMA/Rescue 1122. Analyze the uploaded photo HONESTLY. If the photo is NOT a flood/disaster scene (e.g., indoor room, person selfie, object, document), set inundationDepthMeters=0, inundationGrade="NONE_DETECTED", strandedCount=0, triageCode="NO_HAZARD", hazards=[], boundingBoxes=[], and explain what is actually visible in strandedDetails and suggestedUrduSOS. Otherwise output strictly JSON with: inundationDepthMeters (number), inundationGrade (string), strandedCount (number), strandedDetails (string), structuralIntegrity (string), electricalHazard (string), hazards (array of {name, severity, confidence}), triageCode (CODE_RED | CODE_ORANGE | CODE_YELLOW | NO_HAZARD), triageLabel (string), confidenceScore (number 0-1), suggestedUrduSOS (string in Roman Urdu), boundingBoxes (array of {label, confidence, ymin, xmin, ymax, xmax, color}).'
+              },
+              {
+                role: 'user',
+                content: [
+                  {
+                    type: 'text',
+                    text: prompt || 'Inspect this image accurately. Report flood depth, stranded individuals, and hazards only if genuinely visible.'
+                  },
+                  {
+                    type: 'image_url',
+                    image_url: {
+                      url: imageUrl || imageBase64
+                    }
+                  }
+                ]
+              }
+            ],
+            response_format: { type: 'json_object' }
+          })
+        });
+        clearTimeout(timeout);
+
+        if (response.ok) {
+          const data = await response.json();
+          const content = data.choices?.[0]?.message?.content;
+          if (content) {
+            const parsed = JSON.parse(content);
+            parsed.inferenceEngine = dashscopeKey ? `Alibaba Qwen-VL (${vlmModel} Live Cloud)` : `Cloud VLM (${vlmModel})`;
+            parsed.mode = 'LIVE_API';
+            parsed.isLiveApi = true;
+            parsed.latencyMs = Date.now() - startTime;
+            parsed.processedAt = new Date().toISOString();
+            if (!parsed.coords) parsed.coords = [33.6844, 73.0479];
+            return parsed;
+          }
+        } else {
+          const errJson = await response.json().catch(() => null);
+          if (errJson?.error?.code === 'AccessDenied.Unpurchased') {
+            liveApiError = 'Alibaba DashScope 403 (AccessDenied.Unpurchased): Enable model authorization for your sk-ws-... workspace key (or use your Default Workspace sk-... key) in Alibaba Cloud Model Studio Console.';
+            break;
+          } else if (errJson?.error?.message) {
+            liveApiError = `DashScope (${errJson.error.code || response.status}): ${errJson.error.message}`;
+          } else {
+            liveApiError = `VLM API HTTP ${response.status}`;
+          }
+        }
+      } catch (err) {
+        liveApiError = err.message;
+      }
+    }
+  }
+
+  // Honest Offline Spectral Pixel Analyzer (Never hallucinates drowning victims on non-flood photos!)
+  const waterMudRatio = typeof imageStats?.waterMudRatio === 'number' ? imageStats.waterMudRatio : 0;
+  const lowerHalfWaterRatio = typeof imageStats?.lowerHalfWaterRatio === 'number' ? imageStats.lowerHalfWaterRatio : 0;
+  const hasFloodSignature = waterMudRatio >= 0.28 && lowerHalfWaterRatio >= 0.32;
+
+  if (!hasFloodSignature) {
+    return {
+      id: `vision_offline_${Date.now()}`,
+      title: 'Uploaded Photo — Offline Spectral Check',
+      location: 'Custom Uploaded Image',
+      coords: [33.6844, 73.0479],
+      inundationDepthMeters: 0,
+      inundationGrade: 'UNVERIFIED_SCENE',
+      strandedCount: 0,
+      strandedDetails: 'No clear floodwater inundation signature detected in offline spectral check',
+      structuralIntegrity: 'Requires live Qwen-VL cloud key for neural object & person detection',
+      electricalHazard: 'None verified offline',
+      hazards: [
+        {
+          name: 'Offline Heuristic Mode — Live VLM Key Required for Arbitrary Photos',
+          severity: 'LOW',
+          confidence: 0.99
+        }
+      ],
+      triageCode: 'UNVERIFIED',
+      triageLabel: 'CONFIGURE DASHSCOPE_API_KEY FOR FULL NEURAL PHOTO TRIAGE',
+      confidenceScore: 0.5,
+      suggestedUrduSOS: 'Tasweer upload ki gayi hai — maqami team se tasdeeq darkar hai.',
+      boundingBoxes: [],
+      inferenceEngine: liveApiError ? 'Offline Spectral Filter (Cloud Key Error)' : 'Offline Spectral Filter (No Cloud Key)',
+      mode: 'LOCAL_HEURISTIC',
+      isLiveApi: false,
+      apiConfigured: hasLiveApiKey,
+      note: liveApiError
+        ? `Cloud VLM returned: ${liveApiError}`
+        : 'No floodwater spectral signature detected offline. Set DASHSCOPE_API_KEY in server/.env for live Qwen-VL neural detection.',
+      apiError: liveApiError || undefined,
+      latencyMs: Date.now() - startTime + 35,
+      processedAt: new Date().toISOString()
+    };
+  }
+
+  const estimatedDepth = Number(Math.min(2.4, Math.max(0.5, lowerHalfWaterRatio * 2.6)).toFixed(2));
 
   return {
     id: `vision_local_${Date.now()}`,
-    title: 'Custom Incident Photo Analysis',
+    title: 'Custom Flood Photo — Spectral Waterline Estimate',
     location: 'User Uploaded Field Evidence',
     coords: [33.6844, 73.0479],
     inundationDepthMeters: estimatedDepth,
-    inundationGrade: estimatedDepth > 1.8 ? 'GRADE_3_CRITICAL' : estimatedDepth > 1.4 ? 'GRADE_2_HAZARDOUS' : 'GRADE_1_ELEVATED',
-    strandedCount: estimatedVictims,
-    strandedDetails: `${estimatedVictims} individuals detected in visible proximity`,
-    structuralIntegrity: 'Visual indication of saturated foundation and water ingress',
-    electricalHazard: 'Warning: Grounded municipal cables in flood sector',
+    inundationGrade: estimatedDepth > 1.5 ? 'GRADE_3_HIGH_WATER' : 'GRADE_2_WATERLOGGING',
+    strandedCount: 0,
+    strandedDetails: 'Person count unverified offline (enable DASHSCOPE_API_KEY for neural person detection)',
+    structuralIntegrity: 'Lower-frame water/silt spectral signature detected; field verification advised',
+    electricalHazard: 'Caution: Inspect submerged utility lines before wading',
     hazards: [
-      { name: `Inundation Depth Estimated at ~${estimatedDepth}m`, severity: 'HIGH', confidence: 0.91 },
-      { name: 'Water-Logged Silt & Obstruction Risk', severity: 'MEDIUM', confidence: 0.86 },
-      { name: 'Submerged Infrastructure Hazard', severity: 'HIGH', confidence: 0.88 }
+      { name: `Water/Silt Spectral Coverage (${Math.round(lowerHalfWaterRatio * 100)}% lower frame)`, severity: 'HIGH', confidence: 0.82 },
+      { name: 'Submerged Roadway / Drainage Obstruction Risk', severity: 'MEDIUM', confidence: 0.78 }
     ],
-    triageCode: estimatedDepth > 1.6 || estimatedVictims >= 4 ? 'CODE_RED' : 'CODE_ORANGE',
-    triageLabel: estimatedDepth > 1.6 ? 'PRIORITY SHALLOW JET-BOAT / RESCUE WINCH' : 'RAPID RECEDING MONITORING & FIELD INSPECTION',
-    confidenceScore: 0.89,
-    suggestedUrduSOS: `Pani taqreeban ${estimatedDepth}m charh chuka hai, ${estimatedVictims} log phansay hain, foran imdad darkar hai!`,
+    triageCode: estimatedDepth > 1.5 ? 'CODE_ORANGE' : 'CODE_YELLOW',
+    triageLabel: 'WATERLOGGING DETECTED — VERIFY WITH FIELD RESCUE TEAM',
+    confidenceScore: 0.78,
+    suggestedUrduSOS: `Ilaqay me taqreeban ${estimatedDepth}m pani jama hai, rescue team baraye muaina bhejen.`,
     boundingBoxes: [
-      { label: `Stranded Cluster (${estimatedVictims} detected)`, confidence: 0.90, ymin: 15, xmin: 30, ymax: 55, xmax: 75, color: '#ef4444' },
-      { label: `Inundation Waterline (~${estimatedDepth}m)`, confidence: 0.92, ymin: 50, xmin: 5, ymax: 95, xmax: 95, color: '#06b6d4' },
-      { label: 'Submerged Hazard Perimeter', confidence: 0.85, ymin: 65, xmin: 20, ymax: 90, xmax: 55, color: '#f59e0b' }
+      { label: `Detected Water/Silt Zone (~${estimatedDepth}m est.)`, confidence: 0.82, ymin: 52, xmin: 4, ymax: 96, xmax: 96, color: '#06b6d4' }
     ],
-    inferenceEngine: liveApiError ? 'Local Heuristic (Cloud Key Unactivated)' : 'Local Computer Vision Heuristic (Offline Demonstration)',
+    inferenceEngine: liveApiError ? 'Offline Spectral Water Detector (Cloud Key Error)' : 'Offline Spectral Water Detector',
     mode: 'LOCAL_HEURISTIC',
     isLiveApi: false,
     apiConfigured: hasLiveApiKey,
     note: liveApiError
-      ? `Live API Key present, but Alibaba DashScope returned: ${liveApiError}`
-      : hasLiveApiKey
-        ? 'Using local calibrated heuristics.'
-        : 'To enable live Alibaba Qwen-VL neural reasoning, set DASHSCOPE_API_KEY in server/.env',
+      ? `Cloud API note: ${liveApiError}`
+      : 'Set DASHSCOPE_API_KEY in server/.env for live Qwen-VL-Max person & hazard bounding boxes.',
     apiError: liveApiError || undefined,
-    latencyMs: Date.now() - startTime + 80,
+    latencyMs: Date.now() - startTime + 45,
     processedAt: new Date().toISOString()
   };
 }
@@ -863,7 +989,7 @@ export function getPresetDisasterImages(regionId = 'isb_rwp') {
   const list = REGIONAL_VISION_CATALOG[regionId] || REGIONAL_VISION_CATALOG['isb_rwp'];
   return list.map(p => ({
     ...p,
-    inferenceEngine: 'Qwen-VL Disaster Scenario Calibration',
+    inferenceEngine: 'Gemini Vision Scenario Calibration',
     mode: 'CALIBRATED_PRESET',
     isLiveApi: false
   }));

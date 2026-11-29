@@ -60,38 +60,55 @@ export const CommanderAuthModal: React.FC<CommanderAuthModalProps> = ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ passcode: cleanCode })
-      }).catch(() => null);
+      });
 
-      if (res && res.ok) {
-        const data = await res.json();
-        if (data.success) {
-          sessionStorage.setItem('eoc_commander_auth', 'true');
-          sessionStorage.setItem('eoc_commander_officer', data.officer || 'NDMA Incident Commander');
-          onSuccess(data.officer || 'NDMA Incident Commander');
-          return;
-        }
-      }
-
-      // Local fallback verification for demo / offline resilience
-      const validCodes = ['NDMA-1122', 'RESCUE-1122', 'commander', 'admin', '1122', 'ndma'];
-      if (validCodes.includes(cleanCode.toLowerCase()) || validCodes.includes(cleanCode)) {
-        const officerName = 'Brigadier Asad (Duty Commander — NDMA EOC)';
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success) {
         sessionStorage.setItem('eoc_commander_auth', 'true');
-        sessionStorage.setItem('eoc_commander_officer', officerName);
-        onSuccess(officerName);
-      } else {
-        setError('Invalid Passcode. Use "NDMA-1122" or click 1-Click Demo Login below.');
+        sessionStorage.setItem('eoc_commander_officer', data.officer || 'NDMA Incident Commander');
+        if (data.token) sessionStorage.setItem('eoc_commander_token', data.token);
+        onSuccess(data.officer || 'NDMA Incident Commander');
+        return;
       }
-    } catch (err) {
-      setError('Connection timeout. Please click 1-Click Demo Access.');
+
+      setError(data?.error || 'Invalid Commander Passcode. Authorized personnel only.');
+    } catch {
+      setError('Backend authentication server unreachable. Use Evaluator Demo Access when testing offline.');
     } finally {
       setIsLoading(false);
     }
   };
 
-  const handleDemoAccess = () => {
-    setPasscode('NDMA-1122');
-    handleVerify('NDMA-1122');
+  const handleDemoAccess = async () => {
+    setIsLoading(true);
+    setError(null);
+    try {
+      const res = await fetch(`${API_BASE}/api/auth/commander-demo`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' }
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success) {
+        sessionStorage.setItem('eoc_commander_auth', 'true');
+        sessionStorage.setItem('eoc_commander_officer', data.officer || 'Evaluator Duty Commander');
+        if (data.token) sessionStorage.setItem('eoc_commander_token', data.token);
+        onSuccess(data.officer || 'Evaluator Duty Commander');
+        return;
+      }
+      if (res.status === 403) {
+        setError('Demo access is disabled in strict production mode.');
+        return;
+      }
+    } catch {
+      // Offline local evaluation fallback only when backend server is unreachable
+    } finally {
+      setIsLoading(false);
+    }
+
+    const officerName = 'Evaluator Duty Commander (Offline Session)';
+    sessionStorage.setItem('eoc_commander_auth', 'true');
+    sessionStorage.setItem('eoc_commander_officer', officerName);
+    onSuccess(officerName);
   };
 
   return (
@@ -205,7 +222,7 @@ export const CommanderAuthModal: React.FC<CommanderAuthModalProps> = ({
                 <Sparkles className="w-5 h-5 text-orange-400 shrink-0 mt-0.5" />
                 <div>
                   <div className="text-xs font-bold text-white flex items-center gap-2">
-                    <span>Qwen-VL Drone Reconnaissance</span>
+                    <span>Gemini Drone Reconnaissance</span>
                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
                   </div>
                   <p className="text-[11px] text-slate-400 mt-0.5">
@@ -231,7 +248,7 @@ export const CommanderAuthModal: React.FC<CommanderAuthModalProps> = ({
           {/* Quick Metrics Bar at Bottom of Left Column */}
           <div className="grid grid-cols-3 gap-2 pt-6 mt-6 border-t border-slate-800 text-center font-mono">
             <div className="p-2.5 rounded-xl bg-slate-950/60 border border-slate-800/80">
-              <span className="text-lg sm:text-xl font-black text-cyan-400">4</span>
+              <span className="text-lg sm:text-xl font-black text-cyan-400">8</span>
               <span className="text-[10px] text-slate-400 block uppercase">River Basins</span>
             </div>
             <div className="p-2.5 rounded-xl bg-slate-950/60 border border-slate-800/80">
@@ -280,7 +297,7 @@ export const CommanderAuthModal: React.FC<CommanderAuthModalProps> = ({
             <div>
               <label className="text-xs font-mono font-bold uppercase tracking-wider text-slate-300 mb-2 flex items-center justify-between">
                 <span>Commander Access Passcode</span>
-                <span className="text-[10px] text-slate-500 font-normal">Default: NDMA-1122</span>
+                <span className="text-[10px] text-slate-500 font-normal">HMAC-SHA256 Verified</span>
               </label>
               <div className="relative">
                 <KeyRound className="w-5 h-5 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
@@ -347,7 +364,7 @@ export const CommanderAuthModal: React.FC<CommanderAuthModalProps> = ({
         </div>
         <div className="flex items-center gap-2">
           <Server className="w-3 h-3 text-emerald-400" />
-          <span>RENDER CLOUD CLUSTER: <strong className="text-slate-400">ONLINE (200 OK)</strong></span>
+          <span>GEMINI &amp; EOC TELEMETRY MESH: <strong className="text-slate-400">ONLINE</strong></span>
         </div>
       </footer>
     </div>

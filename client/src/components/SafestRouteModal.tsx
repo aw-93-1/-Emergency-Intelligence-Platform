@@ -172,7 +172,11 @@ export const SafestRouteModal: React.FC<SafestRouteModalProps> = ({
                       <p className="font-bold flex items-center gap-1 mb-0.5">
                         ⚠️ Critical Hazard Intersection:
                       </p>
-                      <p>Flood hazard reported along the selected route. Vehicle access is unsafe.</p>
+                      <p>
+                        {activeSafeRoute.detectedHazards?.[0]
+                          ? `${activeSafeRoute.detectedHazards[0].name} (${activeSafeRoute.detectedHazards[0].risk || 'Impassable flood obstruction'}).`
+                          : 'Flood hazard reported along the direct route. Vehicle access is unsafe.'}
+                      </p>
                     </div>
                   </div>
                 </div>
@@ -202,9 +206,11 @@ export const SafestRouteModal: React.FC<SafestRouteModalProps> = ({
                     </div>
                     <div className="p-2 bg-emerald-950/60 border border-emerald-700/50 rounded text-[11px] text-emerald-200 mt-2">
                       <p className="font-bold flex items-center gap-1 mb-0.5">
-                        ✅ Bypass Clearance Verified:
+                        ✅ Polygon & Roadblock Clearance Verified:
                       </p>
-                      <p>Routes via elevated 9th Avenue Flyover & Srinagar Highway. Free of waterlogging.</p>
+                      <p>
+                        Routes via {activeSafeRoute.recommendedBypassName || activeSafeRoute.detectedHazards?.[0]?.detourRecommended || 'verified elevated arterial corridor'}. Verified clear of flood polygons.
+                      </p>
                     </div>
                   </div>
                 </div>

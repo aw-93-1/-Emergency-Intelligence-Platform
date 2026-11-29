@@ -146,7 +146,7 @@ export const RoleGateway: React.FC<RoleGatewayProps> = ({
                 </div>
                 <div className="flex items-center gap-2.5">
                   <Sparkles className="w-4 h-4 text-blue-400 shrink-0" />
-                  <span>Commander AI priority solver & Qwen-VL drone damage</span>
+                  <span>Commander Gemini copilot &amp; drone damage scanner</span>
                 </div>
               </div>
             </div>

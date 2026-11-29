@@ -179,10 +179,14 @@ export const CitizenReportModal: React.FC<CitizenReportModalProps> = ({
 
   useEffect(() => {
     const textLower = reportText.toLowerCase();
-    if (textLower.includes('road') || textLower.includes('rasta') || textLower.includes('blocked') || textLower.includes('submerged')) {
+    const isLifeSafety = /trapped|stranded|rescue|roof|chhat|chat|phans|drown|boat|oxygen|cardiac|entered ground floor|پھنس|چھت|کشتی|آکسیجن/.test(reportText.toLowerCase());
+    if (isLifeSafety) {
+      setPreviewCategory('RESCUE_NEEDED');
+      setPreviewSeverity(9);
+    } else if (textLower.includes('road') || textLower.includes('rasta') || textLower.includes('blocked') || textLower.includes('submerged')) {
       setPreviewCategory('ROAD_BLOCKED');
       setPreviewSeverity(8);
-    } else if (textLower.includes('water') || textLower.includes('paani') || textLower.includes('saaf')) {
+    } else if (textLower.includes('drinking water') || textLower.includes('pipeline') || textLower.includes('saaf') || textLower.includes('ration')) {
       setPreviewCategory('WATER_SHORTAGE');
       setPreviewSeverity(7);
     } else if (textLower.includes('power') || textLower.includes('bijli') || textLower.includes('grid')) {
@@ -196,7 +200,7 @@ export const CitizenReportModal: React.FC<CitizenReportModalProps> = ({
       setPreviewSeverity(reportText ? 9 : 5);
     }
 
-    const match = textLower.match(/(\d+)\s*(people|persons|afrad|log|individuals|bachay|bache)/i);
+    const match = textLower.match(/(\d+)\s*(people|persons|afrad|log|individuals|families|bachay|bache)/i);
     if (match && match[1]) {
       setPreviewHeadcount(parseInt(match[1], 10));
     } else {
@@ -409,7 +413,7 @@ export const CitizenReportModal: React.FC<CitizenReportModalProps> = ({
                     <Camera className="w-3.5 h-3.5 text-cyan-400" />
                     <span>Damage Photo Evidence:</span>
                   </span>
-                  <span className="text-[10px] text-cyan-400 font-mono font-bold">QWEN-VL 72B</span>
+                  <span className="text-[10px] text-cyan-400 font-mono font-bold">GEMINI VISION</span>
                 </label>
                 <button
                   type="button"
@@ -428,10 +432,10 @@ export const CitizenReportModal: React.FC<CitizenReportModalProps> = ({
                   <span className="truncate flex items-center gap-1.5 font-mono">
                     <Eye className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
                     {visionAssessment
-                      ? `✓ Qwen-VL: ${visionAssessment.inundationDepthMeters}m depth / ${visionAssessment.strandedCount} stranded`
+                      ? `✓ Gemini Vision: ${visionAssessment.inundationDepthMeters}m depth / ${visionAssessment.strandedCount} stranded`
                       : showVisionInspector
-                        ? 'Hide Qwen-VL Vision Inspector'
-                        : '⚡ Open Qwen-VL Vision Scanner'}
+                        ? 'Hide Gemini Vision Scanner'
+                        : '⚡ Open Gemini Vision Scanner'}
                   </span>
                   {showVisionInspector ? <ChevronUp className="w-3.5 h-3.5 shrink-0" /> : <ChevronDown className="w-3.5 h-3.5 shrink-0" />}
                 </button>

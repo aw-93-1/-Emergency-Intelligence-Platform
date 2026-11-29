@@ -7,17 +7,25 @@ node_modules/
 dist/
 build/
 
-# Environment and Secrets
+# Environment and Secrets (Never commit any .env files)
 .env
-.env.local
-.env.development.local
-.env.test.local
-.env.production.local
+.env.*
+**/.env
+**/.env.*
+!*.env.example
+!**/.env.example
 *.local
-client/.env.local
-client/.env.*.local
-server/.env.local
-server/.env.*.local
+client/.env
+client/.env.*
+server/.env
+server/.env.*
+!server/.env.example
+!client/.env.example
+
+# Temporary scratch & runtime databases
+scratch/
+server/data/emergency_db.json
+server/data/*.tmp
 
 # Logs and system
 npm-debug.log*
@@ -25,4 +33,3 @@ yarn-debug.log*
 yarn-error.log*
 .DS_Store
 *.log
-server/data/emergency_db.json

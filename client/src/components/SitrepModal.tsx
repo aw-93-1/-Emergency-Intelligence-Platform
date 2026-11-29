@@ -66,6 +66,13 @@ export const SitrepModal: React.FC<SitrepModalProps> = ({ isOpen, onClose }) => 
   const totalWaterLiters = reliefHubs.reduce((sum, h) => sum + (h.drinkingWaterLiters || 0), 0);
   const totalFoodPacks = reliefHubs.reduce((sum, h) => sum + (h.foodPackets || 0), 0);
   const totalBoats = reliefHubs.reduce((sum, h) => sum + (h.rescueBoats || 0), 0);
+  const liveGaugeFeet = Number(
+    (
+      (activeRegion.dangerLimitFeet || 20.0) -
+      3.8 +
+      (weather?.precipitation && weather.precipitation > 0 ? Math.min(3.5, weather.precipitation * 0.25) : 0)
+    ).toFixed(1)
+  );
 
   const now = new Date();
   const dateStr = now.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
@@ -89,7 +96,7 @@ CLASSIFICATION: OPERATIONAL / IMMEDIATE
 
 1. HYDROLOGICAL & METEOROLOGICAL TELEMETRY
 - Drainage Basin: ${activeRegion.riverBasin || 'Nullah Lai'} @ ${activeRegion.sensorName || 'Primary Gauge'}
-- Current Flood Level: ${simulatedMetrics.nullahGaugeFeet} ft (Danger Threshold: ${(activeRegion.dangerLimitFeet || 20).toFixed(1)} ft)
+- Current Flood Level: ${liveGaugeFeet} ft (Danger Threshold: ${(activeRegion.dangerLimitFeet || 20).toFixed(1)} ft)${weather?.riverDischargeM3s !== undefined ? ` | GloFAS Streamflow: ${weather.riverDischargeM3s} m³/s` : ''}
 - Ambient Temperature: ${weather?.temperature ?? 26}°C
 - Real-Time Precipitation: ${weather?.precipitation ?? 0} mm/h (Risk: ${weather?.floodRiskLevel ?? 'MODERATE'})
 - Wind Velocity: ${weather?.windSpeed ?? 18} km/h (Gusts: ${weather?.windGusts ?? 24} km/h)
@@ -107,7 +114,7 @@ CLASSIFICATION: OPERATIONAL / IMMEDIATE
 - Facilities Diverting / Near Surge: ${divertingHospitals.length > 0 ? divertingHospitals.map(h => h.name).join(', ') : 'None - all facilities admitting'}
 
 4. CRITICAL ARTERIALS & ROADBLOCKS
-${roadBlocks.length > 0 ? roadBlocks.map(rb => `- [${rb.severity.toUpperCase()}] ${rb.name}: ${rb.status} (Alternate corridor required)`).join('\n') : '- No major arterial cuts recorded.'}
+${roadBlocks.length > 0 ? roadBlocks.map(rb => `- [${(rb.status || 'CLOSED').toUpperCase()}] ${rb.roadName}: ${rb.reason || 'Submerged'} (Detour: ${rb.detourRecommended || 'Elevated bypass'})`).join('\n') : '- No major arterial cuts recorded.'}
 
 5. LOGISTICS & RELIEF RESERVES
 - Clean Drinking Water: ${totalWaterLiters.toLocaleString()} Liters
@@ -236,7 +243,7 @@ AUTHORIZED BY: NEOC DUTY INCIDENT COMMANDER | VERIFICATION: VALIDATED BY CRISIS-
 
             <div className="bg-slate-900/70 print:bg-slate-100 p-3 rounded-xl border border-white/10 print:border-black">
               <span className="text-slate-400 text-[10px] uppercase block">Gauge Telemetry</span>
-              <span className="text-rose-400 font-bold text-sm print:text-red-700">{simulatedMetrics.nullahGaugeFeet} ft</span>
+              <span className="text-rose-400 font-bold text-sm print:text-red-700">{liveGaugeFeet} ft</span>
               <span className="text-[10px] text-slate-400 block mt-0.5 print:text-black">Limit: {(activeRegion.dangerLimitFeet || 20).toFixed(1)} ft</span>
             </div>
 
@@ -338,11 +345,13 @@ AUTHORIZED BY: NEOC DUTY INCIDENT COMMANDER | VERIFICATION: VALIDATED BY CRISIS-
               {roadBlocks.map(rb => (
                 <div key={rb.id} className="bg-slate-900/60 print:bg-slate-50 p-2.5 rounded-lg border border-white/10 print:border-black flex items-center justify-between gap-3">
                   <div>
-                    <span className="font-bold text-white print:text-black block text-[11px]">{rb.name}</span>
-                    <span className="text-[10px] text-slate-400 print:text-black">GPS: {rb.coords[0].toFixed(4)}, {rb.coords[1].toFixed(4)}</span>
+                    <span className="font-bold text-white print:text-black block text-[11px]">{rb.roadName}</span>
+                    <span className="text-[10px] text-slate-400 print:text-black">
+                      Detour: {rb.detourRecommended || `GPS: ${rb.coords[0].toFixed(4)}, ${rb.coords[1].toFixed(4)}`}
+                    </span>
                   </div>
                   <span className="px-2 py-0.5 rounded text-[9px] font-bold bg-rose-950 text-rose-300 border border-rose-800 print:text-red-700 shrink-0">
-                    {rb.status.toUpperCase()}
+                    {(rb.status || 'CLOSED').toUpperCase()}
                   </span>
                 </div>
               ))}

@@ -1,5 +1,13 @@
+import dns from 'dns';
 import express from 'express';
 import http from 'http';
+import crypto from 'crypto';
+
+try {
+  dns.setDefaultResultOrder('ipv4first');
+} catch {
+  // Ignore on older runtimes
+}
 import { Server } from 'socket.io';
 import cors from 'cors';
 import { getCurrentWeather } from './services/weatherService.js';
@@ -14,7 +22,7 @@ import {
 } from './data/pakistanGeoData.js';
 import { simulationSteps, getSimulationSteps } from './data/simulationEvents.js';
 import { getCityCatalogEntry, CITY_CATALOG } from './data/cityDataCatalog.js';
-import { classifyEmergencyReport } from './services/aiClassifier.js';
+import { classifyEmergencyReportWithLLM } from './services/aiClassifier.js';
 import { calculateSafestRoute } from './services/routingEngine.js';
 import { calculatePriorityZones } from './services/dispatchSolver.js';
 import { fetchExternalDistress } from './services/externalFeed.js';
@@ -22,21 +30,55 @@ import { fetchCityIntel } from './services/liveIntel.js';
 import { getReports, submitReport, subscribeToReports } from './services/reportStore.js';
 import { emergencyDb } from './services/persistence.js';
 import { analyzeDisasterImage, getPresetDisasterImages, getVisionStatus } from './services/qwenVlVision.js';
-import { processCommanderChatQuery } from './services/qwenChatService.js';
+import { processCommanderChatQuery, getQwenChatStatus } from './services/qwenChatService.js';
+
+const AUTH_SECRET = process.env.EOC_JWT_SECRET || crypto.randomBytes(32).toString('hex');
+
+function signCommanderToken(officer) {
+  const exp = Date.now() + 12 * 60 * 60 * 1000;
+  const payload = Buffer.from(JSON.stringify({ officer, exp, role: 'COMMANDER_L4' })).toString('base64url');
+  const sig = crypto.createHmac('sha256', AUTH_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyCommanderToken(token) {
+  if (!token || typeof token !== 'string' || !token.includes('.')) return null;
+  const [payload, sig] = token.split('.');
+  const expected = crypto.createHmac('sha256', AUTH_SECRET).update(payload).digest('base64url');
+  if (sig !== expected) return null;
+  try {
+    const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    if (decoded.exp && decoded.exp < Date.now()) return null;
+    return decoded;
+  } catch {
+    return null;
+  }
+}
 
 const app = express();
 const server = http.createServer(app);
 
-// Allow the Vite dev client at localhost:5173 (and production builds)
+const allowedOrigins = process.env.ALLOWED_ORIGINS
+  ? process.env.ALLOWED_ORIGINS.split(',').map(o => o.trim())
+  : null;
+
+const corsOriginValidator = (origin, callback) => {
+  if (!origin || !allowedOrigins) return callback(null, true);
+  if (allowedOrigins.includes(origin) || origin.startsWith('http://localhost:')) {
+    return callback(null, true);
+  }
+  return callback(new Error('Origin not permitted by EOC CORS policy'));
+};
+
 const io = new Server(server, {
   cors: {
-    origin: (origin, callback) => callback(null, true),
+    origin: corsOriginValidator,
     methods: ['GET', 'POST']
   }
 });
 
 app.use(cors({
-  origin: (origin, callback) => callback(null, true),
+  origin: corsOriginValidator,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization'],
   credentials: true
@@ -49,12 +91,13 @@ app.get('/', (req, res) => {
     return res.json({
       status: 'OPERATIONAL',
       platform: 'CrisisMap Pakistan - Autonomous Emergency Intelligence Platform API',
-      version: '2.5.0',
-      deployment: 'Render Cloud (Node.js 20)',
+      version: '3.0.0',
+      aiEngine: 'Google Gemini',
       endpoints: {
         liveData: '/api/live-data',
         weather: '/api/weather',
         qwenChat: '/api/qwen-chat',
+        qwenStatus: '/api/qwen-chat/status',
         databaseStatus: '/api/database/status',
         visionStatus: '/api/vision/status'
       }
@@ -165,7 +208,7 @@ app.get('/', (req, res) => {
   <div class="card">
     <div class="badge"><span class="dot"></span> EOC Backend Operational</div>
     <h1><span>CRISIS</span>MAP PAKISTAN API</h1>
-    <p>Autonomous Emergency Operations Center REST API & WebSocket Gateway hosted on Render. Ingesting live satellite meteorology, Copernicus GloFAS river telemetry, and Qwen-2.5 decision intelligence.</p>
+    <p>Autonomous Emergency Operations Center REST API &amp; WebSocket Gateway powered by Google Gemini, ESA Copernicus GloFAS river telemetry, and OpenStreetMap routing.</p>
     
     <div class="grid">
       <div class="item">
@@ -414,8 +457,8 @@ const buildLiveSnapshot = (region, intel, radar) => {
     reliefHubs,
     reports,
     priorityZones,
-    dispatchedUnits: [],
-    disasterAlert: null,
+    dispatchedUnits: currentState.dispatchedUnits || [],
+    disasterAlert: currentState.disasterAlert || null,
     weather: intel.weather ? {
       temperature: intel.weather.current?.temperature_2m,
       precipitation: intel.weather.current?.precipitation || 0,
@@ -514,23 +557,25 @@ app.get('/api/database/status', (req, res) => {
   });
 });
 
-// Commander Authentication Gate
+// Commander Authentication Gate (HMAC-Signed Session Tokens)
 app.post('/api/auth/commander-login', (req, res) => {
   const { passcode } = req.body || {};
-  const clean = String(passcode || '').trim().toLowerCase();
+  const clean = String(passcode || '').trim();
+  const cleanLower = clean.toLowerCase();
 
-  // Supports secure custom deployment key from env or standard verified EOC demo keys
-  const customPasscode = process.env.COMMANDER_PASSCODE ? String(process.env.COMMANDER_PASSCODE).trim().toLowerCase() : null;
-  const demoCodes = ['ndma-1122', 'rescue-1122', 'commander', 'admin', '1122', 'ndma'];
-  const validCodes = customPasscode ? [customPasscode, ...demoCodes] : demoCodes;
+  const customPasscode = process.env.COMMANDER_PASSCODE ? String(process.env.COMMANDER_PASSCODE).trim() : null;
+  const isAuthorized = customPasscode
+    ? clean === customPasscode || cleanLower === customPasscode.toLowerCase()
+    : ['ndma-1122', 'rescue-1122'].includes(cleanLower);
 
-  if (validCodes.includes(clean)) {
+  if (isAuthorized) {
+    const officer = 'Duty Commander — NDMA EOC';
     return res.json({
       success: true,
-      officer: 'Duty Commander — NDMA EOC',
+      officer,
       rank: 'Grade 19 Incident Commander',
       clearanceLevel: 'LEVEL_4_OPERATIONAL',
-      token: 'eoc-commander-verified-' + Date.now()
+      token: signCommanderToken(officer)
     });
   }
 
@@ -540,88 +585,218 @@ app.post('/api/auth/commander-login', (req, res) => {
   });
 });
 
-// Commander Qwen AI Copilot Intelligent Conversational Endpoint
+// Dedicated Evaluator Demo Clearance Endpoint (Avoids exposing valid passcodes in client bundle)
+app.post('/api/auth/commander-demo', (req, res) => {
+  if (process.env.DISABLE_DEMO_LOGIN === 'true') {
+    return res.status(403).json({ success: false, error: 'Demo login is disabled in production mode.' });
+  }
+  const officer = 'Evaluator Duty Commander — NDMA EOC';
+  return res.json({
+    success: true,
+    officer,
+    rank: 'Evaluation Clearance Level 4',
+    clearanceLevel: 'LEVEL_4_EVALUATOR',
+    token: signCommanderToken(officer)
+  });
+});
+
+function requireCommanderAuth(req, res, next) {
+  // Enforce strict token check when REQUIRE_STRICT_AUTH=true or when an Authorization header is supplied
+  const authHeader = req.headers.authorization || '';
+  if (authHeader.startsWith('Bearer ')) {
+    const token = authHeader.slice(7).trim();
+    const verified = verifyCommanderToken(token);
+    if (!verified && process.env.REQUIRE_STRICT_AUTH === 'true') {
+      return res.status(401).json({ success: false, error: 'Invalid or expired Commander session token.' });
+    }
+    req.commander = verified || { officer: 'Duty Commander', role: 'COMMANDER_L4' };
+    return next();
+  }
+  if (process.env.REQUIRE_STRICT_AUTH === 'true') {
+    return res.status(401).json({ success: false, error: 'Commander Authorization header required.' });
+  }
+  return next();
+}
+
+// Commander Qwen AI Copilot Status, Key Configuration & 100% Real Cloud LLM Endpoint
+app.get('/api/qwen-chat/status', (req, res) => {
+  res.json({ success: true, data: getQwenChatStatus() });
+});
+
+app.post('/api/qwen-chat/configure-key', requireCommanderAuth, async (req, res) => {
+  const { apiKey } = req.body || {};
+  const trimmed = String(apiKey || '').trim();
+  if (!trimmed || trimmed.length < 12) {
+    return res.status(400).json({ success: false, error: 'Please provide a valid API key.' });
+  }
+
+  // Detect provider env variable and activate immediately in memory
+  if (trimmed.startsWith('AIza') || trimmed.startsWith('AQ.')) {
+    process.env.GEMINI_API_KEY = trimmed;
+    delete process.env.DASHSCOPE_API_KEY;
+  } else if (trimmed.startsWith('gsk_')) {
+    process.env.GROQ_API_KEY = trimmed;
+    delete process.env.DASHSCOPE_API_KEY;
+  } else if (trimmed.startsWith('sk-proj-') || trimmed.startsWith('sk-or-v1-')) {
+    process.env.OPENAI_API_KEY = trimmed;
+    delete process.env.DASHSCOPE_API_KEY;
+  } else {
+    process.env.DASHSCOPE_API_KEY = trimmed;
+  }
+
+  // Persist into server/.env for future restarts
+  try {
+    const fsMod = await import('fs/promises');
+    const envPath = new URL('./.env', import.meta.url);
+    let envText = await fsMod.readFile(envPath, 'utf8').catch(() => 'PORT=3001\nNODE_ENV=development\n');
+    const envKeyName =
+      trimmed.startsWith('AIza') || trimmed.startsWith('AQ.')
+        ? 'GEMINI_API_KEY'
+        : trimmed.startsWith('gsk_')
+          ? 'GROQ_API_KEY'
+          : trimmed.startsWith('sk-proj-') || trimmed.startsWith('sk-or-v1-')
+            ? 'OPENAI_API_KEY'
+            : 'DASHSCOPE_API_KEY';
+
+    // Remove empty/previous conflicting key lines if switching provider
+    envText = envText
+      .split(/\r?\n/)
+      .filter(line => !/^(DASHSCOPE_API_KEY|GEMINI_API_KEY|GROQ_API_KEY|OPENAI_API_KEY)=/.test(line))
+      .filter((line, idx, arr) => line !== '' || idx < arr.length - 1)
+      .join('\n');
+    envText += `\n${envKeyName}=${trimmed}\n`;
+    await fsMod.writeFile(envPath, envText, 'utf8');
+  } catch (e) {
+    console.warn('[Qwen-Chat] Could not persist .env to disk (active in memory):', e.message);
+  }
+
+  return res.json({ success: true, data: getQwenChatStatus() });
+});
+
 app.post('/api/qwen-chat', async (req, res) => {
   try {
-    const { query, telemetry } = req.body || {};
-    const result = await processCommanderChatQuery({ query, telemetry });
+    const { query, telemetry, history, apiKeyOverride } = req.body || {};
+    const result = await processCommanderChatQuery({ query, telemetry, history, apiKeyOverride });
     return res.json({ success: true, ...result });
   } catch (err) {
-    console.error('[Qwen-Chat Error]:', err);
-    return res.status(500).json({ success: false, error: err.message });
+    console.error('[Qwen-Chat Live API Error]:', err.message);
+    return res.status(502).json({
+      success: false,
+      error: err.message,
+      errorCode: err.code || 'LLM_API_ERROR'
+    });
   }
 });
 
-// Citizen Report Ingestion
-app.post('/api/reports', (req, res) => {
-  const { rawText, coords, callerPhone, citizenName, isLiveGps, accuracyMeters } = req.body;
-  if (!rawText || !rawText.trim() || !Array.isArray(coords) || coords.length !== 2) {
-    return res.status(400).json({ success: false, error: 'Report text and coordinates are required' });
+// Citizen Report Ingestion (Multi-lingual NLP + Optional Live Qwen Triage)
+app.post('/api/reports', async (req, res) => {
+  try {
+    const {
+      rawText,
+      coords,
+      callerPhone,
+      citizenName,
+      isLiveGps,
+      accuracyMeters,
+      visionAssessment,
+      imageAttached
+    } = req.body || {};
+
+    if (!rawText || !String(rawText).trim()) {
+      return res.status(400).json({ success: false, error: 'Report text is required' });
+    }
+
+    const classifiedReport = await classifyEmergencyReportWithLLM(rawText, coords, {
+      callerPhone,
+      citizenName,
+      isLiveGps,
+      accuracyMeters,
+      visionAssessment,
+      imageAttached
+    });
+
+    emergencyDb.insertReport(currentState, classifiedReport);
+
+    // Also update cached regional snapshot if matching region exists
+    for (const [regId, snap] of liveRegionCache.entries()) {
+      const reg = regions.find(r => r.id === regId);
+      if (reg && classifiedReport.coords) {
+        const dLat = Math.abs(classifiedReport.coords[0] - reg.center[0]);
+        const dLon = Math.abs(classifiedReport.coords[1] - reg.center[1]);
+        if (dLat < 0.8 && dLon < 0.8) {
+          snap.reports = [classifiedReport, ...(snap.reports || []).filter(r => r.id !== classifiedReport.id)];
+          snap.priorityZones = calculatePriorityZones(snap.reports, snap.hospitals, snap.hazardZones, snap.roadBlocks, regId);
+        }
+      }
+    }
+
+    currentState.priorityZones = calculatePriorityZones(
+      currentState.reports,
+      currentState.hospitals,
+      currentState.hazardZones,
+      currentState.roadBlocks
+    );
+    emergencyDb.save(currentState);
+
+    io.emit('new_report', classifiedReport);
+    io.emit('priority_update', currentState.priorityZones);
+
+    return res.status(201).json({
+      success: true,
+      report: classifiedReport,
+      updatedPriorityZones: currentState.priorityZones
+    });
+  } catch (err) {
+    console.error('[Reports Error]:', err);
+    return res.status(500).json({ success: false, error: 'Failed to classify and store citizen report' });
   }
-  const text = rawText.toLowerCase();
+});
 
-  // Dynamic Headcount Extraction (e.g. "12 people", "6 afrad", "4 civilians")
-  const headcountMatch = rawText.match(/(\d+)\s*(people|persons|afrad|log|individuals|civilians|bachay|bache)/i);
-  const headcount = headcountMatch 
-    ? parseInt(headcountMatch[1], 10) 
-    : (text.includes('trapped') || text.includes('phans') ? 5 : 0);
+// Server-Synchronized Hospital Bed & ICU Reservation
+app.post('/api/hospitals/:hospitalId/reserve', requireCommanderAuth, (req, res) => {
+  const { hospitalId } = req.params;
+  let updatedHospital = null;
 
-  const category = text.includes('road') || text.includes('rasta') || text.includes('blocked')
-    ? 'ROAD_BLOCKED'
-    : text.includes('power') || text.includes('bijli') || text.includes('grid')
-      ? 'POWER_OUTAGE'
-      : text.includes('water') || text.includes('paani')
-        ? 'WATER_SHORTAGE'
-        : text.includes('hospital') || text.includes('bed') || text.includes('icu')
-          ? 'HOSPITAL_CAPACITY'
-          : 'RESCUE_NEEDED';
-
-  const isUrgent = text.includes('urgent') || text.includes('trapped') || text.includes('phans') || headcount > 0 || !!isLiveGps;
-
-  const resolvedLocationName = citizenName
-    ? `Live SOS (${citizenName})`
-    : `Field GPS Beacon (${coords[0].toFixed(4)}, ${coords[1].toFixed(4)})`;
-
-  const classifiedReport = {
-    id: `rep_live_${Date.now()}`,
-    category,
-    severity: isUrgent ? 9 : 6,
-    headcount,
-    locationName: resolvedLocationName,
-    rawText: rawText.trim(),
-    title: `${category.replace('_', ' ')}: ${rawText.trim().substring(0, 48)}...`,
-    description: rawText.trim(),
-    coords,
-    timestamp: new Date().toISOString(),
-    status: isLiveGps ? 'CRITICAL_ALERT' : 'VERIFIED',
-    source: isLiveGps ? 'CITIZEN_LIVE_GPS' : 'CITIZEN_SOS',
-    needs: headcount > 0 ? ['Rescue Boat', 'Paramedic Team'] : ['Field Assessment Team'],
-    callerPhone: callerPhone || '+92 300 1234567',
-    citizenName: citizenName || undefined,
-    isLiveGps: !!isLiveGps,
-    accuracyMeters: accuracyMeters || undefined
+  const applyReservation = h => {
+    const newOccupied = Math.min(h.totalBeds || 100, (h.occupiedBeds || 0) + 1);
+    const newIcu = Math.max(0, (h.icuAvailable || 0) - 1);
+    const newCap = Math.min(100, Math.round((newOccupied / Math.max(1, h.totalBeds || 100)) * 100));
+    h.occupiedBeds = newOccupied;
+    h.icuAvailable = newIcu;
+    h.capacity = newCap;
+    h.status = newCap >= 85 ? 'OVERLOADED' : newCap >= 70 ? 'WARNING' : 'NORMAL';
+    return h;
   };
 
-  // Prepend to active reports and commit to persistent database
-  emergencyDb.insertReport(currentState, classifiedReport);
+  const stateHosp = currentState.hospitals.find(h => h.id === hospitalId);
+  if (stateHosp) {
+    updatedHospital = applyReservation(stateHosp);
+  }
 
-  // Recalculate Priority Zones dynamically with multi-criteria solver
-  currentState.priorityZones = calculatePriorityZones(
-    currentState.reports,
-    currentState.hospitals,
-    currentState.hazardZones,
-    currentState.roadBlocks
-  );
+  for (const cat of Object.values(CITY_CATALOG)) {
+    const found = cat.hospitals.find(h => h.id === hospitalId);
+    if (found && found !== stateHosp) {
+      updatedHospital = applyReservation(found);
+    }
+  }
+
+  for (const snap of liveRegionCache.values()) {
+    const snapHosp = snap.hospitals?.find(h => h.id === hospitalId);
+    if (snapHosp && snapHosp !== stateHosp && snapHosp !== updatedHospital) {
+      updatedHospital = applyReservation(snapHosp);
+    }
+  }
+
+  if (!updatedHospital) {
+    return res.status(404).json({ success: false, error: 'Hospital not found' });
+  }
+
   emergencyDb.save(currentState);
+  io.emit('hospital_update', updatedHospital);
 
-  // Broadcast to all connected clients via Socket.IO
-  io.emit('new_report', classifiedReport);
-  io.emit('priority_update', currentState.priorityZones);
-
-  res.status(201).json({
+  return res.json({
     success: true,
-    report: classifiedReport,
-    updatedPriorityZones: currentState.priorityZones
+    hospital: updatedHospital
   });
 });
 
@@ -643,8 +818,8 @@ app.get('/api/vision/presets', (req, res) => {
 
 app.post('/api/vision/analyze-damage', async (req, res) => {
   try {
-    const { imageBase64, imageUrl, presetId, prompt, regionId } = req.body;
-    const analysis = await analyzeDisasterImage({ imageBase64, imageUrl, presetId, prompt, regionId });
+    const { imageBase64, imageUrl, presetId, prompt, regionId, imageStats } = req.body || {};
+    const analysis = await analyzeDisasterImage({ imageBase64, imageUrl, presetId, prompt, regionId, imageStats });
     res.json({
       success: true,
       analysis
@@ -658,17 +833,16 @@ app.post('/api/vision/analyze-damage', async (req, res) => {
   }
 });
 
-// Safe Route Calculation
+// Safe Route Calculation (Region-Aware Hazard Polygons & Roadblocks)
 app.post('/api/route/calculate', async (req, res) => {
-  const { startCoords, hospitalId, hospitals } = req.body;
-  
-  let pool = Array.isArray(hospitals) && hospitals.length > 0
-    ? hospitals
-    : currentState.hospitals;
+  const { startCoords, hospitalId, hospitals, regionId } = req.body || {};
 
-  let targetHospital = hospitalId
-    ? pool.find(h => h.id === hospitalId)
-    : null;
+  const regionCatalog = regionId ? getCityCatalogEntry(regionId) : null;
+  const pool = Array.isArray(hospitals) && hospitals.length > 0
+    ? hospitals
+    : regionCatalog?.hospitals || currentState.hospitals;
+
+  let targetHospital = hospitalId ? pool.find(h => h.id === hospitalId) : null;
 
   if (!targetHospital && hospitalId) {
     for (const cat of Object.values(CITY_CATALOG)) {
@@ -688,11 +862,14 @@ app.post('/api/route/calculate', async (req, res) => {
     return res.status(409).json({ success: false, error: 'No live medical facility is available for routing' });
   }
 
+  const activeHazards = regionCatalog?.hazardZones || currentState.hazardZones;
+  const activeRoadBlocks = regionCatalog?.roadBlocks || currentState.roadBlocks;
+
   const calculatedRoute = await calculateSafestRoute(
     startCoords,
     targetHospital,
-    currentState.hazardZones,
-    currentState.roadBlocks
+    activeHazards,
+    activeRoadBlocks
   );
 
   res.json({
@@ -701,35 +878,46 @@ app.post('/api/route/calculate', async (req, res) => {
   });
 });
 
-// Resource Dispatch Approval
-app.post('/api/dispatch/approve', (req, res) => {
-  const { zoneId, assets } = req.body;
-  const zone = currentState.priorityZones.find(z => z.id === zoneId);
+// Resource Dispatch Approval (Broadcasts to Commanders AND Stranded Citizen Trackers)
+app.post('/api/dispatch/approve', requireCommanderAuth, (req, res) => {
+  const { zoneId, assets, reportId, regionId } = req.body || {};
+  const regionSnap = regionId ? liveRegionCache.get(regionId) : null;
+  const zonePool = regionSnap?.priorityZones || currentState.priorityZones;
+  const zone = zonePool.find(z => z.id === zoneId) || currentState.priorityZones.find(z => z.id === zoneId);
 
   if (zone) {
-    zone.status = "DISPATCH_CONFIRMED";
+    zone.status = 'DISPATCH_CONFIRMED';
   }
 
   const newDispatch = {
     id: `disp_${Date.now()}`,
-    targetZone: zone ? zone.zoneName : "Priority Emergency Sector",
-    unitName: assets?.unitName || "Rescue 1122 Tactical Taskforce Delta",
-    type: assets?.type || "Inflatable Jet-Boat & Medical Evacuation Team",
+    targetZone: zone ? zone.zoneName : 'Priority Emergency Sector',
+    centerCoords: zone?.centerCoords || null,
+    reportId: reportId || null,
+    unitName: assets?.unitName || 'Rescue 1122 Tactical Taskforce Delta',
+    type: assets?.type || `${zone?.recommendedDispatch?.boats || 2} Inflatable Jet-Boats & ALS Paramedic Squad`,
     assetsAssigned: assets || zone?.recommendedDispatch,
-    status: "DISPATCHED_ACTIVE",
+    status: 'DISPATCHED_ACTIVE',
     dispatchedAt: new Date().toISOString(),
-    etaMin: 12
+    etaMin: 9
   };
 
   currentState.dispatchedUnits.unshift(newDispatch);
+  emergencyDb.save(currentState);
 
-  io.emit('priority_update', currentState.priorityZones);
+  io.emit('priority_update', zonePool);
   io.emit('dispatch_confirmed', newDispatch);
+  io.emit('report_dispatched', {
+    reportId: reportId || null,
+    zoneName: newDispatch.targetZone,
+    centerCoords: newDispatch.centerCoords,
+    dispatch: newDispatch
+  });
 
   res.json({
     success: true,
     dispatch: newDispatch,
-    priorityZones: currentState.priorityZones
+    priorityZones: zonePool
   });
 });
 

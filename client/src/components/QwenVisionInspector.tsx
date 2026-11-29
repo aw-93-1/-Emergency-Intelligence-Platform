@@ -255,8 +255,14 @@ const REGIONAL_VISION_PRESETS: Record<string, Array<{ id: string; label: string;
   ]
 };
 
-// Client-side Canvas Image Resizer & Compressor (Prevents 413 Payload Too Large)
-const resizeAndCompressImage = (file: File): Promise<string> => {
+interface ImageSpectralStats {
+  waterMudRatio: number;
+  lowerHalfWaterRatio: number;
+  brightness: number;
+}
+
+// Client-side Canvas Image Resizer, Compressor & Spectral Water/Silt Analyzer
+const resizeAndCompressImage = (file: File): Promise<{ base64: string; stats: ImageSpectralStats }> => {
   return new Promise((resolve, reject) => {
     const img = new Image();
     const reader = new FileReader();
@@ -288,14 +294,57 @@ const resizeAndCompressImage = (file: File): Promise<string> => {
       canvas.height = height;
       const ctx = canvas.getContext('2d');
       if (!ctx) {
-        resolve(img.src);
+        resolve({ base64: img.src, stats: { waterMudRatio: 0, lowerHalfWaterRatio: 0, brightness: 128 } });
         return;
       }
 
       ctx.drawImage(img, 0, 0, width, height);
-      // Compress to lightweight JPEG (typically 150-350KB)
+
+      // Sample pixel spectrum for honest offline flood/water vs indoor/object detection
+      let totalSamples = 0;
+      let lowerSamples = 0;
+      let waterMudHits = 0;
+      let lowerWaterHits = 0;
+      let lumSum = 0;
+
+      try {
+        const imgData = ctx.getImageData(0, 0, width, height).data;
+        const step = Math.max(4, Math.floor((width * height) / 4000)) * 4;
+        const halfPixels = Math.floor((width * height) / 2) * 4;
+
+        for (let i = 0; i < imgData.length; i += step) {
+          const r = imgData[i];
+          const g = imgData[i + 1];
+          const b = imgData[i + 2];
+          totalSamples++;
+          lumSum += (r + g + b) / 3;
+
+          const maxC = Math.max(r, g, b);
+          const minC = Math.min(r, g, b);
+          const sat = maxC > 0 ? (maxC - minC) / maxC : 0;
+
+          // Muddy silt brown/grey-green or murky flood cyan/slate water tones (low-to-mid saturation, outdoor water/silt)
+          const isMurkyWater = b >= r - 12 && g >= r - 10 && sat < 0.48 && maxC > 35 && maxC < 215;
+          const isSiltyMud = r > b + 12 && g > b + 6 && Math.abs(r - g) < 32 && sat > 0.12 && sat < 0.52 && maxC > 45 && maxC < 190;
+
+          if (isMurkyWater || isSiltyMud) {
+            waterMudHits++;
+            if (i >= halfPixels) lowerWaterHits++;
+          }
+          if (i >= halfPixels) lowerSamples++;
+        }
+      } catch {
+        // Ignore cross-origin canvas taint if any
+      }
+
+      const stats: ImageSpectralStats = {
+        waterMudRatio: totalSamples > 0 ? Number((waterMudHits / totalSamples).toFixed(3)) : 0,
+        lowerHalfWaterRatio: lowerSamples > 0 ? Number((lowerWaterHits / lowerSamples).toFixed(3)) : 0,
+        brightness: totalSamples > 0 ? Math.round(lumSum / totalSamples) : 128
+      };
+
       const compressedBase64 = canvas.toDataURL('image/jpeg', 0.85);
-      resolve(compressedBase64);
+      resolve({ base64: compressedBase64, stats });
     };
 
     img.onerror = reject;
@@ -349,15 +398,16 @@ export const QwenVisionInspector: React.FC<QwenVisionInspectorProps> = ({
   }, []);
 
   // Fetch or trigger analysis
-  const runAnalysis = async (presetId?: string, imageBase64?: string) => {
+  const runAnalysis = async (presetId?: string, imageBase64?: string, imageStats?: ImageSpectralStats) => {
     setIsAnalyzing(true);
     setError(null);
     try {
-      const payload: any = { regionId: activeRegion?.id };
+      const payload: Record<string, unknown> = { regionId: activeRegion?.id };
       if (presetId) {
         payload.presetId = presetId;
       } else if (imageBase64) {
         payload.imageBase64 = imageBase64;
+        payload.imageStats = imageStats;
       }
 
       const res = await fetch(`${API_BASE}/api/vision/analyze-damage`, {
@@ -376,10 +426,9 @@ export const QwenVisionInspector: React.FC<QwenVisionInspectorProps> = ({
       } else {
         throw new Error(data.error || 'Failed to analyze disaster photo.');
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error('Vision analysis error:', err);
-      // Honest error reporting — never silently inject a fake unrelated report
-      setError(err.message || 'Vision service error: unable to process image.');
+      setError((err as Error).message || 'Vision service error: unable to process image.');
       setAnalysis(null);
     } finally {
       setIsAnalyzing(false);
@@ -392,7 +441,7 @@ export const QwenVisionInspector: React.FC<QwenVisionInspectorProps> = ({
     }
   }, [selectedPreset]);
 
-  // Handle custom image upload with auto-resizing
+  // Handle custom image upload with auto-resizing & spectral check
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -400,11 +449,11 @@ export const QwenVisionInspector: React.FC<QwenVisionInspectorProps> = ({
     try {
       setIsAnalyzing(true);
       setError(null);
-      const compressedBase64 = await resizeAndCompressImage(file);
-      setCustomImage(compressedBase64);
+      const { base64, stats } = await resizeAndCompressImage(file);
+      setCustomImage(base64);
       setSelectedPreset('');
-      await runAnalysis(undefined, compressedBase64);
-    } catch (err: any) {
+      await runAnalysis(undefined, base64, stats);
+    } catch (err: unknown) {
       console.error('Image compression error:', err);
       setError('Failed to process image file. Please try a different photo.');
       setIsAnalyzing(false);
@@ -434,63 +483,102 @@ export const QwenVisionInspector: React.FC<QwenVisionInspectorProps> = ({
     }
   }, [standalone]);
 
+  const formatGradeLabel = (grade?: string) => {
+    if (!grade) return 'Assessed';
+    const map: Record<string, string> = {
+      NONE_DETECTED: 'No flood water detected',
+      UNVERIFIED_SCENE: 'Needs visual verification',
+      GRADE_1_MINOR: 'Minor street waterlogging',
+      GRADE_2_WATERLOGGING: 'Moderate waterlogging',
+      GRADE_2_HAZARDOUS: 'Hazardous flood depth',
+      GRADE_3_HIGH_WATER: 'High flood water',
+      GRADE_3_CRITICAL: 'Critical flood depth',
+      GRADE_4_IMPASSABLE: 'Severe / Impassable depth'
+    };
+    if (map[grade]) return map[grade];
+    return grade
+      .replace(/_/g, ' ')
+      .toLowerCase()
+      .replace(/\b\w/g, c => c.toUpperCase());
+  };
+
+  const formatTriageBadge = (code?: string) => {
+    switch (code) {
+      case 'CODE_RED':
+        return {
+          label: 'Critical Priority',
+          cls: 'bg-rose-500/20 text-rose-200 border-rose-500/40'
+        };
+      case 'CODE_ORANGE':
+        return {
+          label: 'High Priority',
+          cls: 'bg-amber-500/20 text-amber-200 border-amber-500/40'
+        };
+      case 'CODE_YELLOW':
+        return {
+          label: 'Moderate Priority',
+          cls: 'bg-yellow-500/20 text-yellow-200 border-yellow-500/40'
+        };
+      case 'NO_HAZARD':
+        return {
+          label: 'No Flood Hazard',
+          cls: 'bg-emerald-500/20 text-emerald-200 border-emerald-500/40'
+        };
+      default:
+        return {
+          label: 'Pending Review',
+          cls: 'bg-slate-800 text-slate-300 border-slate-700'
+        };
+    }
+  };
+
+  const triageBadge = formatTriageBadge(analysis?.triageCode);
+
   return (
-    <div className={`bg-[#080d19] text-slate-100 font-['Plus_Jakarta_Sans'] ${
-      standalone
-        ? 'fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-black/90 backdrop-blur-md'
-        : 'rounded-2xl border border-cyan-800/40 p-4 sm:p-5 shadow-lg my-3'
-    }`}>
-      <div className={`w-full ${standalone ? 'max-w-4xl max-h-[92vh] overflow-y-auto bg-slate-900 border border-slate-700/80 rounded-2xl p-5 sm:p-6 shadow-2xl' : ''}`}>
-        
-        {/* Header Badge */}
-        <div className="flex items-center justify-between border-b border-slate-800 pb-3 mb-4">
-          <div className="flex items-center gap-3">
-            <div className="p-2.5 rounded-xl bg-cyan-950 border border-cyan-500/60 text-cyan-400 shadow-sm">
+    <div
+      className={`text-slate-100 font-['Plus_Jakarta_Sans',sans-serif] ${
+        standalone
+          ? 'fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-slate-950/80 backdrop-blur-sm animate-in fade-in'
+          : 'rounded-2xl bg-slate-900 border border-slate-700/80 p-4 sm:p-5 shadow-lg my-3'
+      }`}
+    >
+      <div
+        className={`w-full ${
+          standalone
+            ? 'max-w-4xl max-h-[90vh] overflow-y-auto bg-slate-900 border border-slate-700/80 rounded-2xl p-5 sm:p-6 shadow-2xl'
+            : ''
+        }`}
+      >
+        {/* Clean Header */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-4 mb-5">
+          <div className="flex items-center gap-3.5">
+            <div className="w-10 h-10 rounded-xl bg-sky-500/15 border border-sky-500/30 flex items-center justify-center text-sky-400 shrink-0">
               <Eye className="w-5 h-5" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
-                <h3 className="font-extrabold text-base text-white tracking-tight flex items-center gap-1.5">
-                  <span>Qwen-VL Vision Intelligence</span>
-                  <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full font-bold border ${
-                    liveApiConnected
-                      ? 'bg-emerald-950 text-emerald-300 border-emerald-500/50'
-                      : 'bg-cyan-950 text-cyan-300 border-cyan-500/50'
-                  }`}>
-                    {liveApiConnected ? '🟢 LIVE CLOUD INFERENCE' : 'DISASTER CALIBRATION SUITE'}
-                  </span>
+              <div className="flex items-center gap-2.5">
+                <h3 className="font-bold text-base sm:text-lg text-white tracking-tight">
+                  Gemini Vision
                 </h3>
+                <span className="inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                  {liveApiConnected ? 'Online' : 'Ready'}
+                </span>
               </div>
-              <p className="text-xs text-slate-400 font-mono">
-                Visual Flood Depth Estimation, Stranded Person Localization & Structural Hazards
+              <p className="text-xs sm:text-sm text-slate-400 mt-0.5">
+                Flood depth estimation, stranded people detection, and structural safety check
               </p>
             </div>
           </div>
 
-          {standalone && onClose && (
-            <button
-              onClick={onClose}
-              className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-white transition-colors"
-            >
-              <X className="w-5 h-5" />
-            </button>
-          )}
-        </div>
-
-        {/* Preset Selector & Upload Bar */}
-        <div className="space-y-2 mb-4">
-          <div className="flex items-center justify-between text-xs font-mono text-slate-400">
-            <span className="flex items-center gap-1.5">
-              <Crosshair className="w-3.5 h-3.5 text-cyan-400" />
-              <span>SELECT DISASTER FEED OR UPLOAD CUSTOM PHOTO:</span>
-            </span>
+          <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="text-cyan-400 hover:text-cyan-300 text-[11px] font-bold underline flex items-center gap-1 cursor-pointer"
+              className="px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 active:bg-sky-700 text-white text-xs sm:text-sm font-semibold flex items-center gap-2 transition-colors shadow-sm cursor-pointer"
             >
-              <UploadCloud className="w-3.5 h-3.5" />
-              <span>Upload Custom Photo</span>
+              <UploadCloud className="w-4 h-4" />
+              <span>Upload Photo</span>
             </button>
             <input
               ref={fileInputRef}
@@ -499,11 +587,34 @@ export const QwenVisionInspector: React.FC<QwenVisionInspectorProps> = ({
               className="hidden"
               onChange={handleFileUpload}
             />
+
+            {standalone && onClose && (
+              <button
+                onClick={onClose}
+                className="p-2 rounded-xl hover:bg-slate-800 text-slate-400 hover:text-white transition-colors"
+                aria-label="Close Gemini Vision"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Sample Disaster Scenes */}
+        <div className="mb-5">
+          <div className="flex items-center justify-between mb-2.5">
+            <span className="text-xs font-medium text-slate-400">
+              Sample scenes for {activeRegion?.name || 'Islamabad / Rawalpindi'} (or upload any custom photo)
+            </span>
+            {customImage && (
+              <span className="text-xs font-medium text-sky-400">
+                Showing uploaded photo
+              </span>
+            )}
           </div>
 
-          {/* Preset Buttons */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-            {currentPresets.map((opt) => {
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            {currentPresets.map(opt => {
               const isSelected = selectedPreset === opt.id && !customImage;
               return (
                 <button
@@ -514,20 +625,21 @@ export const QwenVisionInspector: React.FC<QwenVisionInspectorProps> = ({
                     setError(null);
                     setSelectedPreset(opt.id);
                   }}
-                  className={`text-left p-2.5 rounded-xl border transition-all flex flex-col justify-between ${
+                  className={`text-left p-3.5 rounded-xl border transition-all flex flex-col justify-between ${
                     isSelected
-                      ? 'bg-cyan-950/70 border-cyan-400 text-white shadow-sm ring-1 ring-cyan-500/50'
-                      : 'bg-slate-950/70 border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                      ? 'bg-sky-950/50 border-sky-500/70 text-white shadow-sm'
+                      : 'bg-slate-950/60 border-slate-800 text-slate-300 hover:border-slate-700 hover:bg-slate-800/50'
                   }`}
                 >
-                  <div className="flex items-center justify-between mb-1">
-                    <span className="text-sm">{opt.icon}</span>
-                    <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-white/5 border border-white/10 text-cyan-300">
-                      {opt.tag}
+                  <div className="flex items-center gap-2 mb-1">
+                    <span className="text-base">{opt.icon}</span>
+                    <span className="text-sm font-semibold text-white truncate">
+                      {opt.label}
                     </span>
                   </div>
-                  <span className="text-xs font-bold font-mono text-slate-100">{opt.label}</span>
-                  <span className="text-[10px] text-slate-400 line-clamp-1 mt-0.5">{opt.desc}</span>
+                  <p className="text-xs text-slate-400 leading-relaxed line-clamp-2">
+                    {opt.desc}
+                  </p>
                 </button>
               );
             })}
@@ -536,91 +648,128 @@ export const QwenVisionInspector: React.FC<QwenVisionInspectorProps> = ({
 
         {/* Error Alert Display */}
         {error && (
-          <div className="p-4 bg-rose-950/70 border border-rose-800 rounded-xl my-3 text-center space-y-2">
-            <AlertTriangle className="w-5 h-5 text-rose-400 mx-auto animate-bounce" />
-            <p className="text-xs font-mono text-rose-200">{error}</p>
+          <div className="p-4 bg-rose-950/60 border border-rose-500/40 rounded-xl mb-5 flex flex-col sm:flex-row items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 text-sm text-rose-200">
+              <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0" />
+              <span>{error}</span>
+            </div>
             <button
               type="button"
               onClick={() => {
                 setCustomImage(null);
                 setError(null);
-                setSelectedPreset('preset_dhok_kala_khan');
+                setSelectedPreset(currentPresets[0]?.id || 'preset_dhok_kala_khan');
               }}
-              className="px-3 py-1.5 bg-slate-900 border border-slate-700 hover:border-slate-500 text-xs text-slate-200 rounded-lg font-mono transition-colors"
+              className="px-3.5 py-1.5 bg-slate-900 border border-slate-700 hover:border-slate-500 text-xs font-medium text-slate-200 rounded-lg transition-colors shrink-0"
             >
-              Switch to Calibrated Disaster Scenario
+              Reset to sample scene
             </button>
           </div>
         )}
 
-        {/* Vision Scanner Canvas */}
-        <div className="relative rounded-xl border border-slate-800 bg-slate-950 overflow-hidden mb-4 aspect-[16/9] max-h-[300px] flex items-center justify-center select-none shadow-inner">
-          
-          {/* Visual Scene Graphic or Custom Image */}
+        {/* Full-Width Vision Canvas */}
+        <div className="relative w-full h-[250px] sm:h-[300px] rounded-xl border border-slate-800 bg-slate-950 overflow-hidden mb-5 select-none">
           {customImage ? (
             <img
               src={customImage}
-              alt="Uploaded Disaster Incident Evidence"
-              className="w-full h-full object-cover"
+              alt="Uploaded incident photo"
+              className="w-full h-full object-contain bg-slate-950"
             />
           ) : (
-            // High-fidelity calibrated disaster visual graphic
             <div className="w-full h-full relative overflow-hidden bg-gradient-to-b from-slate-900 via-[#0e1e38] to-[#08203d]">
-              <svg className="w-full h-full absolute inset-0 opacity-80" viewBox="0 0 800 450" preserveAspectRatio="none">
-                <defs>
-                  <linearGradient id="waterGrad" x1="0%" y1="0%" x2="0%" y2="100%">
-                    <stop offset="0%" stopColor="#0891b2" stopOpacity="0.4" />
-                    <stop offset="50%" stopColor="#0284c7" stopOpacity="0.7" />
-                    <stop offset="100%" stopColor="#0369a1" stopOpacity="0.95" />
-                  </linearGradient>
-                  <pattern id="rain" width="20" height="20" patternUnits="userSpaceOnUse">
-                    <line x1="2" y1="0" x2="0" y2="12" stroke="#67e8f9" strokeWidth="0.8" opacity="0.3" />
-                  </pattern>
-                </defs>
+              {(() => {
+                const pid = selectedPreset.toLowerCase();
+                const isUnderpassOrVehicle = /faizabad|underpass|causeway|cantt|rohri|western|choti/.test(pid);
+                const isTransformerScene = /transformer|lakshmi|spiny|bandar/.test(pid);
+                const isMountainOrBridge = /bridge|bypass|mingora|hanna|katcha|ravi|taunsa/.test(pid);
 
-                <rect width="800" height="450" fill="url(#rain)" />
+                return (
+                  <svg className="w-full h-full absolute inset-0 opacity-90" viewBox="0 0 800 450" preserveAspectRatio="none">
+                    <defs>
+                      <linearGradient id="waterGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+                        <stop offset="0%" stopColor="#0891b2" stopOpacity="0.45" />
+                        <stop offset="55%" stopColor="#0284c7" stopOpacity="0.75" />
+                        <stop offset="100%" stopColor="#0f172a" stopOpacity="0.96" />
+                      </linearGradient>
+                      <pattern id="rain" width="24" height="24" patternUnits="userSpaceOnUse">
+                        <line x1="2" y1="0" x2="0" y2="12" stroke="#67e8f9" strokeWidth="0.8" opacity="0.22" />
+                      </pattern>
+                    </defs>
+                    <rect width="800" height="450" fill="url(#rain)" />
 
-                {/* Submerged Buildings */}
-                <rect x="60" y="140" width="180" height="260" fill="#1e293b" stroke="#334155" strokeWidth="2" />
-                <rect x="280" y="80" width="220" height="320" fill="#0f172a" stroke="#1e293b" strokeWidth="2" />
-                <rect x="540" y="120" width="200" height="280" fill="#1e293b" stroke="#334155" strokeWidth="2" />
-
-                {/* Rooftop Parapet with marooned individuals */}
-                <rect x="290" y="70" width="200" height="15" fill="#334155" />
-                <circle cx="340" cy="60" r="7" fill="#f87171" />
-                <rect x="335" y="67" width="10" height="12" rx="2" fill="#ef4444" />
-                <circle cx="360" cy="58" r="7" fill="#f87171" />
-                <rect x="355" y="65" width="10" height="14" rx="2" fill="#ef4444" />
-                <circle cx="380" cy="62" r="6" fill="#fb923c" />
-                <rect x="376" y="68" width="8" height="11" rx="2" fill="#f97316" />
-                <circle cx="395" cy="61" r="6" fill="#fbbf24" />
-                <rect x="391" y="67" width="8" height="12" rx="2" fill="#eab308" />
-
-                {/* Utility pole & Submerged Transformer */}
-                <line x1="120" y1="200" x2="120" y2="380" stroke="#64748b" strokeWidth="4" />
-                <line x1="100" y1="220" x2="140" y2="220" stroke="#64748b" strokeWidth="3" />
-                <rect x="105" y="240" width="30" height="40" fill="#334155" stroke="#f59e0b" strokeWidth="1.5" />
-
-                {/* Submerged Flood Water Overlay */}
-                <rect x="0" y="250" width="800" height="200" fill="url(#waterGrad)" />
-                <path d="M0 250 Q200 242, 400 250 T800 250 L800 450 L0 450 Z" fill="#0284c7" opacity="0.5" />
-                <line x1="0" y1="250" x2="800" y2="250" stroke="#22d3ee" strokeWidth="2" strokeDasharray="6,4" />
-              </svg>
+                    {isUnderpassOrVehicle ? (
+                      <>
+                        <polygon points="0,60 220,160 220,450 0,450" fill="#1e293b" stroke="#334155" strokeWidth="2" />
+                        <polygon points="800,60 580,160 580,450 800,450" fill="#1e293b" stroke="#334155" strokeWidth="2" />
+                        <rect x="180" y="30" width="440" height="36" fill="#0f172a" stroke="#475569" strokeWidth="2" />
+                        <rect x="295" y="210" width="195" height="65" rx="14" fill="#334155" stroke="#94a3b8" strokeWidth="2" />
+                        <rect x="325" y="185" width="135" height="32" rx="8" fill="#475569" stroke="#cbd5e1" strokeWidth="1.5" />
+                        <circle cx="370" cy="172" r="9" fill="#f87171" />
+                        <circle cx="415" cy="174" r="9" fill="#fb923c" />
+                        <rect x="0" y="195" width="800" height="255" fill="url(#waterGrad)" />
+                        <ellipse cx="670" cy="360" rx="58" ry="22" fill="none" stroke="#f59e0b" strokeWidth="2" strokeDasharray="5,4" />
+                        <line x1="0" y1="195" x2="800" y2="195" stroke="#38bdf8" strokeWidth="2" strokeDasharray="6,4" />
+                      </>
+                    ) : isTransformerScene ? (
+                      <>
+                        <rect x="50" y="60" width="350" height="340" fill="#0f172a" stroke="#334155" strokeWidth="2" />
+                        <polygon points="45,155 415,155 435,185 35,185" fill="#1e293b" stroke="#64748b" strokeWidth="2" />
+                        <circle cx="140" cy="135" r="8" fill="#fb923c" />
+                        <circle cx="185" cy="133" r="8" fill="#f87171" />
+                        <circle cx="230" cy="136" r="8" fill="#fbbf24" />
+                        <circle cx="275" cy="134" r="8" fill="#f87171" />
+                        <line x1="540" y1="90" x2="540" y2="410" stroke="#64748b" strokeWidth="6" />
+                        <line x1="630" y1="90" x2="630" y2="410" stroke="#64748b" strokeWidth="6" />
+                        <rect x="530" y="175" width="110" height="75" rx="4" fill="#334155" stroke="#ef4444" strokeWidth="2.5" />
+                        <polygon points="585,155 572,182 595,182 580,210" fill="#facc15" />
+                        <circle cx="585" cy="180" r="24" fill="#ef4444" opacity="0.28" />
+                        <rect x="0" y="245" width="800" height="205" fill="url(#waterGrad)" />
+                        <line x1="0" y1="245" x2="800" y2="245" stroke="#38bdf8" strokeWidth="2" strokeDasharray="6,4" />
+                      </>
+                    ) : isMountainOrBridge ? (
+                      <>
+                        <polygon points="0,90 210,230 0,450" fill="#1e293b" />
+                        <polygon points="800,75 570,235 800,450" fill="#1e293b" />
+                        <rect x="260" y="155" width="270" height="45" rx="6" fill="#334155" stroke="#94a3b8" strokeWidth="2" />
+                        <circle cx="355" cy="138" r="8" fill="#ef4444" />
+                        <circle cx="395" cy="136" r="8" fill="#fb923c" />
+                        <circle cx="435" cy="139" r="8" fill="#fbbf24" />
+                        <rect x="0" y="205" width="800" height="245" fill="url(#waterGrad)" />
+                        <path d="M0 225 Q180 198, 380 225 T800 215 L800 450 L0 450 Z" fill="#0284c7" opacity="0.55" />
+                        <line x1="0" y1="205" x2="800" y2="205" stroke="#38bdf8" strokeWidth="2" strokeDasharray="6,4" />
+                      </>
+                    ) : (
+                      <>
+                        <rect x="60" y="140" width="180" height="260" fill="#1e293b" stroke="#334155" strokeWidth="2" />
+                        <rect x="300" y="95" width="320" height="305" fill="#0f172a" stroke="#1e293b" strokeWidth="2" />
+                        <rect x="310" y="82" width="300" height="16" fill="#334155" />
+                        <circle cx="395" cy="70" r="8" fill="#f87171" />
+                        <circle cx="435" cy="68" r="8" fill="#f87171" />
+                        <circle cx="475" cy="72" r="7" fill="#fb923c" />
+                        <circle cx="510" cy="71" r="7" fill="#fbbf24" />
+                        <line x1="150" y1="210" x2="150" y2="390" stroke="#64748b" strokeWidth="4" />
+                        <rect x="135" y="255" width="30" height="42" fill="#334155" stroke="#f59e0b" strokeWidth="1.5" />
+                        <rect x="0" y="235" width="800" height="215" fill="url(#waterGrad)" />
+                        <line x1="0" y1="235" x2="800" y2="235" stroke="#38bdf8" strokeWidth="2" strokeDasharray="6,4" />
+                      </>
+                    )}
+                  </svg>
+                );
+              })()}
             </div>
           )}
 
-          {/* HUD Scanline Animation */}
+          {/* Clean Loading Overlay */}
           {isAnalyzing && (
-            <div className="absolute inset-0 pointer-events-none z-20 flex flex-col justify-between">
-              <div className="w-full h-1 bg-gradient-to-r from-transparent via-cyan-400 to-transparent shadow-[0_0_15px_#22d3ee] animate-bounce" />
-              <div className="bg-cyan-950/80 border border-cyan-500/60 px-3 py-1.5 rounded-lg text-cyan-300 font-mono text-xs font-bold mx-auto mb-4 flex items-center gap-2 shadow-[0_0_20px_rgba(6,182,212,0.6)]">
-                <Sparkles className="w-4 h-4 animate-spin text-cyan-400" />
-                <span>MULTIMODAL PIXEL SCANNING IN PROGRESS...</span>
+            <div className="absolute inset-0 bg-slate-950/60 backdrop-blur-[2px] z-20 flex items-center justify-center">
+              <div className="bg-slate-900 border border-slate-700 px-4 py-2.5 rounded-xl text-slate-100 text-sm font-medium flex items-center gap-2.5 shadow-lg">
+                <Sparkles className="w-4 h-4 animate-spin text-sky-400" />
+                <span>Analyzing image...</span>
               </div>
             </div>
           )}
 
-          {/* Bounding Box Overlays */}
+          {/* Bounding Box Overlays (Only when Custom Image is NOT object-contain or using calibrated scene) */}
           {analysis && !isAnalyzing && analysis.boundingBoxes?.map((b, idx) => {
             const isHovered = activeBoxHover === idx;
             return (
@@ -633,150 +782,123 @@ export const QwenVisionInspector: React.FC<QwenVisionInspectorProps> = ({
                   left: `${b.xmin}%`,
                   width: `${b.xmax - b.xmin}%`,
                   height: `${b.ymax - b.ymin}%`,
-                  borderColor: b.color || '#22d3ee'
+                  borderColor: b.color || '#38bdf8'
                 }}
-                className={`absolute border-2 transition-all cursor-pointer pointer-events-auto z-10 rounded-sm ${
-                  isHovered
-                    ? 'bg-cyan-500/20 shadow-[0_0_25px_rgba(6,182,212,0.8)]'
-                    : 'bg-black/15 shadow-[0_0_10px_rgba(0,0,0,0.5)]'
+                className={`absolute border-2 transition-all cursor-pointer pointer-events-auto z-10 rounded-md ${
+                  isHovered ? 'bg-sky-500/15' : 'bg-black/10'
                 }`}
               >
-                {/* Corner crosshairs */}
-                <div className="absolute top-0 left-0 w-2 h-2 border-t-2 border-l-2 border-white" />
-                <div className="absolute top-0 right-0 w-2 h-2 border-t-2 border-r-2 border-white" />
-                <div className="absolute bottom-0 left-0 w-2 h-2 border-b-2 border-l-2 border-white" />
-                <div className="absolute bottom-0 right-0 w-2 h-2 border-b-2 border-r-2 border-white" />
-
-                {/* Box Tag */}
                 <span
-                  style={{ backgroundColor: b.color || '#0891b2' }}
-                  className="absolute -top-6 left-0 text-[10px] font-mono font-bold text-white px-1.5 py-0.5 rounded shadow whitespace-nowrap flex items-center gap-1"
+                  style={{ backgroundColor: b.color || '#0284c7' }}
+                  className="absolute -top-6 left-0 text-[11px] font-semibold text-white px-2 py-0.5 rounded-md shadow whitespace-nowrap"
                 >
-                  <span>{b.label}</span>
-                  <span className="opacity-80">({Math.round(b.confidence * 100)}%)</span>
+                  {b.label} ({Math.round(b.confidence * 100)}%)
                 </span>
               </div>
             );
           })}
 
-          {/* Top telemetry banner */}
-          <div className="absolute top-2 left-2 z-10 bg-slate-950/85 border border-cyan-500/40 rounded-lg px-2 py-1 font-mono text-[10px] text-cyan-300 flex items-center gap-2">
-            <span className={`w-2 h-2 rounded-full ${analysis?.isLiveApi ? 'bg-emerald-400 animate-ping' : 'bg-cyan-400'}`} />
+          {/* Clean Top Corner Pills */}
+          <div className="absolute top-3 left-3 z-10 bg-slate-900/90 backdrop-blur-sm border border-slate-700/80 rounded-lg px-2.5 py-1 text-xs font-medium text-slate-200 flex items-center gap-2">
+            <span className={`w-2 h-2 rounded-full ${analysis?.isLiveApi ? 'bg-emerald-400' : 'bg-sky-400'}`} />
             <span>
               {analysis?.mode === 'LIVE_API'
-                ? 'LIVE QWEN-VL CLOUD'
+                ? 'Gemini Vision'
                 : analysis?.mode === 'CALIBRATED_PRESET'
-                  ? 'CALIBRATED SCENARIO'
-                  : 'LOCAL VISION HEURISTIC'}
+                  ? 'Sample Scene'
+                  : 'Local Scan'}
             </span>
-            <span className="text-slate-500">|</span>
-            <span>{analysis?.latencyMs || 160}ms</span>
           </div>
 
-          <div className="absolute top-2 right-2 z-10 bg-slate-950/85 border border-rose-500/40 rounded-lg px-2 py-1 font-mono text-[10px] text-rose-300 font-bold">
-            {analysis?.triageCode || 'CODE_RED'}
-          </div>
+          {analysis && (
+            <div className={`absolute top-3 right-3 z-10 backdrop-blur-sm border rounded-lg px-2.5 py-1 text-xs font-semibold ${triageBadge.cls}`}>
+              {triageBadge.label}
+            </div>
+          )}
         </div>
 
-        {/* Multimodal Telemetry Metrics */}
+        {/* Clean, Readable 4-Card Assessment Summary */}
         {analysis && (
-          <div className="space-y-3">
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-              {/* Depth Gauge */}
-              <div className="bg-slate-950/90 border border-cyan-800/60 p-2.5 rounded-xl font-mono">
-                <span className="text-[10px] text-slate-400 block mb-0.5 flex items-center gap-1">
-                  <Droplets className="w-3 h-3 text-cyan-400" />
-                  <span>INUNDATION DEPTH:</span>
-                </span>
-                <span className="font-extrabold text-cyan-300 text-sm sm:text-base">
-                  {analysis.inundationDepthMeters}m
-                </span>
-                <span className="text-[9px] text-slate-500 block truncate">
-                  {analysis.inundationGrade}
-                </span>
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              {/* Water Depth */}
+              <div className="bg-slate-950/70 border border-slate-800 p-3.5 rounded-xl">
+                <div className="text-xs font-medium text-slate-400 flex items-center gap-1.5 mb-1.5">
+                  <Droplets className="w-3.5 h-3.5 text-sky-400" />
+                  <span>Water depth</span>
+                </div>
+                <div className="font-bold text-lg text-white">
+                  {analysis.inundationDepthMeters} m
+                </div>
+                <div className="text-xs text-slate-400 mt-0.5">
+                  {formatGradeLabel(analysis.inundationGrade)}
+                </div>
               </div>
 
-              {/* Stranded Count */}
-              <div className="bg-slate-950/90 border border-rose-800/60 p-2.5 rounded-xl font-mono">
-                <span className="text-[10px] text-slate-400 block mb-0.5 flex items-center gap-1">
-                  <Users className="w-3 h-3 text-rose-400" />
-                  <span>STRANDED PERSONS:</span>
-                </span>
-                <span className="font-extrabold text-rose-300 text-sm sm:text-base">
-                  {analysis.strandedCount} Visible
-                </span>
-                <span className="text-[9px] text-slate-500 block truncate">
-                  Confidence: {Math.round(analysis.confidenceScore * 100)}%
-                </span>
+              {/* Stranded People */}
+              <div className="bg-slate-950/70 border border-slate-800 p-3.5 rounded-xl">
+                <div className="text-xs font-medium text-slate-400 flex items-center gap-1.5 mb-1.5">
+                  <Users className="w-3.5 h-3.5 text-rose-400" />
+                  <span>Stranded people</span>
+                </div>
+                <div className="font-bold text-lg text-white">
+                  {analysis.strandedCount === 0
+                    ? 'None detected'
+                    : `${analysis.strandedCount} ${analysis.strandedCount === 1 ? 'person' : 'people'}`}
+                </div>
+                <div className="text-xs text-slate-400 mt-0.5 line-clamp-2">
+                  {analysis.strandedDetails || `Confidence ${Math.round(analysis.confidenceScore * 100)}%`}
+                </div>
               </div>
 
-              {/* Structural Integrity */}
-              <div className="bg-slate-950/90 border border-amber-800/60 p-2.5 rounded-xl font-mono">
-                <span className="text-[10px] text-slate-400 block mb-0.5 flex items-center gap-1">
-                  <AlertTriangle className="w-3 h-3 text-amber-400" />
-                  <span>STRUCTURAL RISK:</span>
-                </span>
-                <span className="font-extrabold text-amber-300 text-xs sm:text-xs line-clamp-1">
-                  {analysis.structuralIntegrity.split(' ')[0]} {analysis.structuralIntegrity.split(' ')[1] || 'Erosion'}
-                </span>
-                <span className="text-[9px] text-slate-500 block truncate">
-                  Masonry Checked
-                </span>
+              {/* Structural Condition */}
+              <div className="bg-slate-950/70 border border-slate-800 p-3.5 rounded-xl">
+                <div className="text-xs font-medium text-slate-400 flex items-center gap-1.5 mb-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Structural condition</span>
+                </div>
+                <div className="font-semibold text-sm text-slate-100 leading-snug line-clamp-3">
+                  {analysis.structuralIntegrity || 'Intact'}
+                </div>
               </div>
 
-              {/* Electrical Hazard */}
-              <div className="bg-slate-950/90 border border-red-800/60 p-2.5 rounded-xl font-mono">
-                <span className="text-[10px] text-slate-400 block mb-0.5 flex items-center gap-1">
-                  <Zap className="w-3 h-3 text-red-400" />
-                  <span>POWER / GRID HAZARD:</span>
-                </span>
-                <span className="font-extrabold text-red-400 text-xs sm:text-xs line-clamp-1">
-                  {analysis.electricalHazard.split('(')[0] || 'Active Hazard'}
-                </span>
-                <span className="text-[9px] text-slate-500 block truncate">
-                  11kV Submersion
-                </span>
+              {/* Electrical & Utility Risk */}
+              <div className="bg-slate-950/70 border border-slate-800 p-3.5 rounded-xl">
+                <div className="text-xs font-medium text-slate-400 flex items-center gap-1.5 mb-1.5">
+                  <Zap className="w-3.5 h-3.5 text-orange-400" />
+                  <span>Power & utility safety</span>
+                </div>
+                <div className="font-semibold text-sm text-slate-100 leading-snug line-clamp-3">
+                  {analysis.electricalHazard || 'No visible electrical hazard'}
+                </div>
               </div>
             </div>
 
-            {/* Urdu / English Synthesized SOS Broadcast Banner */}
-            <div className="bg-slate-950/90 border border-slate-800 p-3 rounded-xl font-mono text-xs">
-              <div className="flex items-center justify-between text-[11px] text-slate-400 mb-1">
-                <span className="text-cyan-400 font-bold flex items-center gap-1">
-                  <Sparkles className="w-3 h-3" />
-                  <span>SYNTHESIZED DISTRESS SOS (URDU / ROMAN URDU):</span>
+            {/* Clean Incident Summary & Recommended Action */}
+            <div className="bg-slate-950/70 border border-slate-800 p-4 rounded-xl">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                <span className="text-xs font-semibold text-slate-300">
+                  Emergency summary
                 </span>
-                <span className="text-[10px] bg-red-950 text-red-300 border border-red-800/60 px-2 py-0.5 rounded font-bold">
-                  {analysis.triageLabel}
-                </span>
+                {analysis.triageLabel && (
+                  <span className="text-xs font-semibold px-2.5 py-0.5 rounded-md bg-slate-800 text-sky-300 border border-slate-700">
+                    {analysis.triageLabel}
+                  </span>
+                )}
               </div>
-              <p className="text-slate-200 text-xs leading-relaxed bg-slate-900/80 p-2 rounded-lg border border-slate-800 font-mono">
-                "{analysis.suggestedUrduSOS}"
+              <p className="text-sm text-slate-200 leading-relaxed">
+                {analysis.suggestedUrduSOS}
               </p>
             </div>
 
-            {/* Transparent Inference Engine & Configuration Badge */}
-            <div className="flex items-center justify-between text-[11px] font-mono text-slate-400 px-1">
-              <span className="flex items-center gap-1.5">
-                <Info className="w-3 h-3 text-cyan-400" />
-                <span>Engine: <strong className="text-slate-200">{analysis.inferenceEngine}</strong></span>
-              </span>
-              {analysis.note && (
-                <span className="text-[10px] text-amber-400/90 italic">
-                  {analysis.note}
-                </span>
-              )}
-            </div>
-
-            {/* Action Bar */}
+            {/* Apply to Citizen SOS Form Button (When Opened from SOS Form) */}
             {onApplyToReport && (
               <button
                 type="button"
                 onClick={handleApply}
-                className="w-full py-3 rounded-xl bg-gradient-to-r from-cyan-600 via-teal-600 to-cyan-700 hover:from-cyan-500 hover:to-teal-500 text-white font-extrabold text-xs tracking-wider uppercase shadow-[0_0_25px_rgba(6,182,212,0.4)] flex items-center justify-center gap-2 transition-all cursor-pointer"
+                className="w-full py-3 px-4 rounded-xl bg-sky-600 hover:bg-sky-500 active:bg-sky-700 text-white font-semibold text-sm flex items-center justify-center gap-2 transition-colors shadow-sm cursor-pointer"
               >
-                <Zap className="w-4 h-4 text-amber-300" />
-                <span>Inject Vision Telemetry Into Citizen SOS Form</span>
+                <span>Attach Photo Assessment to SOS Report</span>
                 <ArrowRight className="w-4 h-4" />
               </button>
             )}

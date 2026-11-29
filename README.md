@@ -11,16 +11,16 @@
 [![Express.js](https://img.shields.io/badge/Express.js_4-000000?style=for-the-badge&logo=express&logoColor=white)](https://expressjs.com/)
 [![Socket.io](https://img.shields.io/badge/Socket.io-010101?style=for-the-badge&logo=socketdotio&logoColor=white)](https://socket.io/)
 [![Leaflet GIS](https://img.shields.io/badge/Leaflet_GIS-199900?style=for-the-badge&logo=leaflet&logoColor=white)](https://leafletjs.com/)
-[![Alibaba Qwen](https://img.shields.io/badge/Alibaba_Qwen--2.5_%26_VL-FF6A00?style=for-the-badge&logo=alibabacloud&logoColor=white)](https://github.com/QwenLM)
+[![Google Gemini](https://img.shields.io/badge/Google_Gemini-4285F4?style=for-the-badge&logo=googlegemini&logoColor=white)](https://aistudio.google.com/)
 [![Copernicus GloFAS](https://img.shields.io/badge/ESA_Copernicus_GloFAS-003399?style=for-the-badge&logo=european-space-agency&logoColor=white)](https://www.globalfloods.eu/)
 [![Vercel Deployment](https://img.shields.io/badge/Deployed_on_Vercel-000000?style=for-the-badge&logo=vercel&logoColor=white)](https://emergency-intelligence-platform-one.vercel.app/)
 [![Render Deployment](https://img.shields.io/badge/Deployed_on_Render-46E3B7?style=for-the-badge&logo=render&logoColor=black)](https://emergency-intelligence-platform.onrender.com)
 
 </div>
 
-> **CrisisMap Pakistan** is a mission-critical, AI-driven disaster response and tactical coordination platform engineered for the **National Disaster Management Authority (NDMA)**, **Provincial Disaster Management Authorities (PDMAs)**, **Rescue 1122**, and regional Emergency Operations Centers (EOCs).
+> **CrisisMap Pakistan** is a mission-critical disaster response and tactical coordination platform engineered for the **National Disaster Management Authority (NDMA)**, **Provincial Disaster Management Authorities (PDMAs)**, **Rescue 1122**, and regional Emergency Operations Centers (EOCs).
 >
-> Built with modern resilient engineering, it bridges citizen distress telemetry with military-grade dispatch optimization—featuring **100% live GPS citizen survival mode**, **nationwide multi-region adaptation across 8 disaster-prone Pakistani basins**, **live Copernicus GloFAS river streamflow telemetry**, **Alibaba Qwen-VL multimodal visual triage**, **an intelligent fuzzy-comprehension Commander Qwen AI Copilot**, **hazard-avoiding evacuation routing**, and **zero-loss ACID state persistence**.
+> Built with modern resilient engineering, it bridges citizen distress telemetry with dispatch optimization—featuring **live GPS citizen survival mode with offline queue & 2G SMS backup**, **nationwide multi-region adaptation across 8 disaster-prone Pakistani basins**, **live Copernicus GloFAS river streamflow telemetry**, **Google Gemini Vision flood damage triage**, **Commander Gemini EOC Copilot**, **polygon hazard-avoiding evacuation routing**, and **zero-loss ACID state persistence**.
 
 ---
 
@@ -59,7 +59,7 @@ During severe monsoon inundations, glacial lake outburst floods (GLOFs), and urb
 
 ### 💡 How CrisisMap Solves This in Reality:
 * **True Live GPS Citizen Survival:** Connects directly to device hardware (`navigator.geolocation.watchPosition`) to establish exact ground-truth coordinates and compute the nearest safe relief shelter via live Haversine geodesic math.
-* **Human-Tolerant AI Comprehension:** Powered by a dual-tier Levenshtein distance and fuzzy token semantic engine that forgives typos, abbreviations, and Roman Urdu (`"hsptl bed kahan hy"`, `"faizabd blok rasta"`, `"pni"`).
+* **Multi-Language Emergency Triage:** Understands English, Roman Urdu, and Urdu (`اردو`) distress calls via Google Gemini with multi-lingual emergency classification.
 * **Tactical Ergonomics:** Eliminates visual noise and jarring neon glares. Employs a single-view native scroll and an authentic **Tactical Distress Red** palette designed for rapid decision-making under extreme stress.
 * **Topological Hazard Routing:** Explicitly identifies flooded choke points (e.g. 4.2ft submersion at Faizabad underpass) and calculates elevated bypass detours (9th Ave Flyover) to trauma centers with open beds, demonstrating a **94% reduction in casualty risk**.
 * **Zero-Loss ACID Persistence:** Atomic file transactions (`server/data/emergency_db.json`) guarantee data survival through power cuts and server restarts.
@@ -146,17 +146,16 @@ CrisisMap delivers specialized, purpose-built interfaces tailored to the two cri
 * **Emergency Distress Wire:** Citizens can dictate emergencies in voice (Urdu / Roman Urdu / English) and attach photos with client-side canvas compression (12MB $\to$ 250KB in 40ms).
 * **Live Socket Streaming:** Dispatches distress beacons directly to all connected EOC screens in under 150ms.
 
-### 2. 👁️ Localized Alibaba Qwen-VL Multimodal Vision Intelligence
-* **Visual Flood Depth Triangulation:** Determines water levels against real urban structures (e.g., `1.85m Grade 3 Submersion`).
-* **Marooned Victim Localization:** Detects trapped individuals on rooftops, balconies, and vehicle chassis with confidence-rated bounding boxes.
+### 2. 👁️ Gemini Vision Damage Assessment
+* **Visual Flood Depth Triangulation:** Determines water levels against urban structures (e.g., `1.85m` flood submersion).
+* **Marooned Victim Localization:** Detects trapped individuals on rooftops, balconies, and vehicles with localized bounding boxes.
 * **Submerged Infrastructure Scanners:** Detects high-voltage electrical transformers, 11kV lines, and hazardous underwater drain suction.
 * **Region-Specific Landmark Scenarios:** Built-in calibrated presets for key Pakistani infrastructure (Faizabad Interchange, Korangi Causeway, Nowshera GT Road Bridge, Swat Mingora Bypass, Sukkur Barrage).
 
-### 3. 🤖 Intelligent Commander Qwen AI Copilot
-* **Fuzzy NLP & Typo Tolerance:** Evaluates queries using **Levenshtein distance calculation** and comprehensive emergency token dictionaries.
-* **Multi-Dialect Fluency:** Fluently comprehends operational queries in English, Roman Urdu, and colloquial abbreviations (`"hsptl"`, `"faizabd"`, `"pni"`, `"kashti"`).
-* **Agentic Chain-of-Thought:** Displays step-by-step reasoning citing real-time telemetry before generating tactical directives.
-* **1-Click Interactive Directives:** Automatically provides actionable buttons (`[Plot Safe Evacuation Route]`, `[Open Resource Dispatch Matrix]`, `[Log Citizen SOS]`).
+### 3. 🤖 Commander Gemini EOC Copilot
+* **Real-Time Telemetry Context:** Dynamically injects active hospital bed counts, trapped civilian reports, road blockades, weather, and relief depot reserves into Google Gemini on every query.
+* **Multi-Dialect Fluency:** Comprehends and answers operational queries in English, Urdu, and Roman Urdu.
+* **1-Click Interactive Directives:** Provides actionable buttons (`[Plot Safe Evacuation Route]`, `[Open Resource Dispatch Matrix]`, `[Generate Official SITREP]`).
 
 ### 4. 🌊 Live Copernicus GloFAS & Basin Hydrology
 * **Copernicus Global Flood Awareness System (GloFAS):** Directly ingests European Space Agency / ECMWF hydrological streamflow models via Open-Meteo.
@@ -362,8 +361,8 @@ The platform is engineered for seamless cloud hosting: **Frontend on Vercel** an
 4. In **Environment Variables**, configure:
    * `PORT` = `3001`
    * `NODE_ENV` = `production`
-   * `CLIENT_ORIGIN` = `https://emergency-intelligence-platform.vercel.app` *(or `*`)*
-   * `DASHSCOPE_API_KEY` = *(Optional Alibaba Cloud Key for live Qwen-VL / Qwen-2.5)*
+   * `CLIENT_ORIGIN` = `https://emergency-intelligence-platform-one.vercel.app` *(or `*`)*
+   * `GEMINI_API_KEY` = *(Your Google AI Studio Gemini API Key)*
 5. Click **Create Web Service**. Render will deploy your REST API and WebSocket gateway with SSL enabled out of the box.
 
 ---

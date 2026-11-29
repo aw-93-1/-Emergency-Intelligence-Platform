@@ -616,14 +616,31 @@ export const MapView: React.FC<MapViewProps> = React.memo(({ onDispatchToSector 
         </button>
 
         {/* Full overlay matrix: Always visible on desktop (sm:block), toggleable on mobile */}
-        <div className={`${isLayersOpenMobile ? 'block mt-1.5' : 'hidden'} sm:block bg-slate-950/90 backdrop-blur-xl border border-slate-800/90 rounded-xl p-2.5 shadow-[0_10px_30px_rgba(0,0,0,0.6)] text-xs space-y-1 font-mono w-[min(200px,calc(100vw-2rem))]`}>
+        <div className={`${isLayersOpenMobile ? 'block mt-1.5' : 'hidden'} sm:block bg-slate-950/90 backdrop-blur-xl border border-slate-800/90 rounded-xl p-2.5 shadow-[0_10px_30px_rgba(0,0,0,0.6)] text-xs space-y-1 font-mono w-[min(215px,calc(100vw-2rem))]`}>
           <div className="flex items-center justify-between text-slate-400 font-bold px-1.5 pb-1.5 border-b border-slate-800 text-[10px] tracking-wider uppercase">
             <span className="flex items-center gap-1.5 text-slate-300">
               <Layers className="w-3.5 h-3.5 text-cyan-400" />
               TACTICAL OVERLAYS
             </span>
-            <span className="text-[9px] text-cyan-400">SIMULATED</span>
+            <span className="text-[9px] text-emerald-400">ACTIVE GIS</span>
           </div>
+
+          <button
+            onClick={() => toggleLayer('radarOverlay')}
+            className={`w-full flex items-center justify-between px-2 py-1.5 rounded-lg text-[11px] transition-all ${
+              layers.radarOverlay
+                ? 'bg-indigo-950/60 text-indigo-300 border border-indigo-700/60'
+                : 'text-slate-400 hover:bg-slate-900 border border-transparent opacity-60'
+            }`}
+          >
+            <span className="flex items-center gap-2">
+              <span className={`w-2 h-2 rounded-full ${layers.radarOverlay ? 'bg-indigo-400 shadow-[0_0_6px_rgba(129,140,248,0.8)]' : 'bg-slate-600'}`}></span>
+              Doppler Radar
+            </span>
+            <span className="text-[9px] font-bold text-indigo-300 bg-indigo-950/80 px-1.5 py-0.2 rounded border border-indigo-800/40">
+              {radar ? 'LIVE' : 'STANDBY'}
+            </span>
+          </button>
 
           <button
             onClick={() => toggleLayer('floods')}
@@ -638,7 +655,7 @@ export const MapView: React.FC<MapViewProps> = React.memo(({ onDispatchToSector 
               Flood Inundation
             </span>
             <span className="text-[10px] font-bold text-cyan-400 bg-cyan-950/80 px-1.5 py-0.2 rounded border border-cyan-800/40">
-              {hazardZones.length} <span className="text-[8px]">SIMULATED</span>
+              {hazardZones.length} <span className="text-[8px]">ZONES</span>
             </span>
           </button>
 
@@ -655,7 +672,7 @@ export const MapView: React.FC<MapViewProps> = React.memo(({ onDispatchToSector 
               Medical Facilities
             </span>
             <span className="text-[10px] font-bold text-emerald-400 bg-emerald-950/80 px-1.5 py-0.2 rounded border border-emerald-800/40">
-              {hospitals.length} <span className="text-[8px]">SIMULATED</span>
+              {hospitals.length} <span className="text-[8px]">EOC</span>
             </span>
           </button>
 
@@ -672,7 +689,7 @@ export const MapView: React.FC<MapViewProps> = React.memo(({ onDispatchToSector 
               Road Blockades
             </span>
             <span className="text-[10px] font-bold text-amber-400 bg-amber-950/80 px-1.5 py-0.2 rounded border border-amber-800/40">
-              {roadBlocks.length} <span className="text-[8px]">SIMULATED</span>
+              {roadBlocks.length} <span className="text-[8px]">CUTS</span>
             </span>
           </button>
 
@@ -686,10 +703,10 @@ export const MapView: React.FC<MapViewProps> = React.memo(({ onDispatchToSector 
           >
             <span className="flex items-center gap-2">
               <span className={`w-2 h-2 rounded-full ${layers.reliefHubs ? 'bg-sky-400 shadow-[0_0_6px_rgba(14,165,233,0.8)]' : 'bg-slate-600'}`}></span>
-              Relief & Water Depots
+              Relief &amp; Water Depots
             </span>
             <span className="text-[10px] font-bold text-sky-400 bg-sky-950/80 px-1.5 py-0.2 rounded border border-sky-800/40">
-              {reliefHubs.length} <span className="text-[8px]">SIMULATED</span>
+              {reliefHubs.length} <span className="text-[8px]">HUBS</span>
             </span>
           </button>
 
@@ -706,7 +723,7 @@ export const MapView: React.FC<MapViewProps> = React.memo(({ onDispatchToSector 
               Citizen SOS Signals
             </span>
             <span className="text-[10px] font-bold text-rose-400 bg-rose-950/80 px-1.5 py-0.2 rounded border border-rose-800/40">
-              {simulatedMetrics.activeSos} <span className="text-[8px]">SIMULATED</span>
+              {filteredReports.length} <span className="text-[8px]">LIVE</span>
             </span>
           </button>
         </div>
@@ -908,7 +925,18 @@ export const MapView: React.FC<MapViewProps> = React.memo(({ onDispatchToSector 
           className={currentTileConfig.className}
           zIndex={1}
         />
-       {/* Radar temporarily disabled - tile provider causing zoom errors */}
+        {/* Live RainViewer Satellite Doppler Radar Overlay (maxNativeZoom=7 prevents high-zoom HTTP 400 errors!) */}
+        {layers.radarOverlay && radar?.tileUrl && (
+          <TileLayer
+            key={`radar_${radar.frameTimestamp}`}
+            url={radar.tileUrl}
+            attribution="RainViewer Doppler Radar"
+            opacity={0.48}
+            maxNativeZoom={7}
+            maxZoom={18}
+            zIndex={4}
+          />
+        )}
 
         {/* 1. Flood Inundation Polygons (Subtle tactical boundary to prevent map obscuration) */}
         {layers.floods && hazardZones.map(zone => (

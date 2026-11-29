@@ -1,4 +1,4 @@
-// Data: live city API snapshots and SSE community reports; derived UI state only.
+// Real-time Crisis Operations Context: Socket.IO sync, Offline SOS Queue, Polygon-Safe OSRM Routing & Live Telemetry.
 
 import React, {
   createContext,
@@ -8,9 +8,7 @@ import React, {
   useCallback,
   useRef,
 } from 'react';
-
 import { io, Socket } from 'socket.io-client';
-
 import {
   EmergencyReport,
   Hospital,
@@ -25,21 +23,12 @@ import {
   ReportCategory,
   WeatherData,
   RadarData,
+  LayerState,
 } from '../types';
-
 import { defaultRegions } from '../data/pakistanGeoData';
-
-import {
-  createSimulatedCityData,
-  SimulatedMetrics,
-} from '../data/simulatedCityData';
-
-// ============================================================
-// CONTEXT TYPE
-// ============================================================
+import { createSimulatedCityData, SimulatedMetrics } from '../data/simulatedCityData';
 
 interface CrisisContextType {
-  // Data State
   reports: EmergencyReport[];
   hospitals: Hospital[];
   hazardZones: HazardZone[];
@@ -54,68 +43,38 @@ interface CrisisContextType {
 
   weather: WeatherData | null;
   weatherLoading: boolean;
-
   radar: RadarData | null;
   intelLoading: boolean;
-
   simulatedMetrics: SimulatedMetrics;
 
-  // Selection & Route State
   selectedReport: EmergencyReport | null;
   selectedHospital: Hospital | null;
   selectedPriorityZone: PriorityZone | null;
   activeSafeRoute: SafestRoute | null;
   highlightedCoords: [number, number] | null;
 
-  // UI / Layer Controls
   activeCategoryFilter: ReportCategory | 'ALL';
-
-  layers: {
-    floods: boolean;
-    hospitals: boolean;
-    roadBlocks: boolean;
-    reliefHubs: boolean;
-    sosPins: boolean;
-    safeRouteOverlay: boolean;
-  };
+  layers: LayerState;
 
   latestIncomingSos: EmergencyReport | null;
   clearLatestIncomingSos: () => void;
+
+  offlineQueueCount: number;
+  latestDispatchNotice: DispatchedUnit | null;
 
   simulationRunning: boolean;
   simulationStep: number;
   isConnectedToServer: boolean;
 
-  // Actions
-  setActiveCategoryFilter: (
-    cat: ReportCategory | 'ALL'
-  ) => void;
-
-  toggleLayer: (
-    layerKey: keyof CrisisContextType['layers']
-  ) => void;
-
+  setActiveCategoryFilter: (cat: ReportCategory | 'ALL') => void;
+  toggleLayer: (layerKey: keyof LayerState) => void;
+  enableRadarLayer: () => void;
   setActiveRegion: (region: Region) => void;
-
-  setSelectedReport: (
-    report: EmergencyReport | null
-  ) => void;
-
-  setSelectedHospital: (
-    hosp: Hospital | null
-  ) => void;
-
-  setSelectedPriorityZone: (
-    zone: PriorityZone | null
-  ) => void;
-
-  setHighlightedCoords: (
-    coords: [number, number] | null
-  ) => void;
-
-  setActiveSafeRoute: (
-    route: SafestRoute | null
-  ) => void;
+  setSelectedReport: (report: EmergencyReport | null) => void;
+  setSelectedHospital: (hosp: Hospital | null) => void;
+  setSelectedPriorityZone: (zone: PriorityZone | null) => void;
+  setHighlightedCoords: (coords: [number, number] | null) => void;
+  setActiveSafeRoute: (route: SafestRoute | null) => void;
 
   submitCitizenReport: (
     text: string,
@@ -123,1657 +82,888 @@ interface CrisisContextType {
     phone?: string,
     citizenName?: string,
     isLiveGps?: boolean,
-    accuracyMeters?: number
+    accuracyMeters?: number,
+    visionAssessment?: unknown,
+    imageAttached?: boolean
   ) => Promise<EmergencyReport>;
 
-  calculateSafeRoute: (
-    startCoords?: [number, number],
-    hospitalId?: string
-  ) => Promise<SafestRoute>;
-
-  reserveHospitalBed: (hospitalId: string) => void;
-
-  approveDispatch: (
-    zoneId: string,
-    assets?: any
-  ) => Promise<void>;
-
+  calculateSafeRoute: (startCoords?: [number, number], hospitalId?: string) => Promise<SafestRoute>;
+  reserveHospitalBed: (hospitalId: string) => Promise<void>;
+  approveDispatch: (zoneId: string, assets?: unknown, reportId?: string) => Promise<void>;
   startSimulation: () => void;
-
   resetSimulation: () => void;
-
   refreshWeather: () => Promise<void>;
-
-  fetchCityIntel: (
-    city: {
-      name: string;
-      lat: number;
-      lon: number;
-    }
-  ) => Promise<void>;
+  fetchCityIntel: (city: { name: string; lat: number; lon: number }) => Promise<void>;
 }
 
-// ============================================================
-// REAL APIs
-// ============================================================
+const WEATHER_API = 'https://api.open-meteo.com/v1/forecast';
+const OFFLINE_SOS_QUEUE_KEY = 'crisismap_offline_sos_queue_v1';
 
-const WEATHER_API =
-  'https://api.open-meteo.com/v1/forecast';
-
-const EARTHQUAKE_API =
-  'https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/all_day.geojson';
-
-const API_BASE =
+export const API_BASE =
   import.meta.env.VITE_API_URL ||
-  (typeof window !== 'undefined' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
+  (typeof window !== 'undefined' &&
+  (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
     ? 'http://localhost:3001'
     : 'https://emergency-intelligence-platform.onrender.com');
 
-// ============================================================
-// CONTEXT
-// ============================================================
+function getAuthHeaders(): Record<string, string> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (typeof window !== 'undefined') {
+    const token = sessionStorage.getItem('eoc_commander_token');
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+  }
+  return headers;
+}
 
-const CrisisContext =
-  createContext<CrisisContextType | undefined>(undefined);
+function readOfflineQueue(): Array<Record<string, unknown>> {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(OFFLINE_SOS_QUEUE_KEY);
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
+  }
+}
 
-// ============================================================
-// PROVIDER
-// ============================================================
+function writeOfflineQueue(items: Array<Record<string, unknown>>) {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(OFFLINE_SOS_QUEUE_KEY, JSON.stringify(items));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
-export const CrisisProvider: React.FC<{
-  children: React.ReactNode;
-}> = ({ children }) => {
-  const initialSimulation =
-    createSimulatedCityData(defaultRegions[0]);
+// Client-side geometric helpers for offline/fallback polygon-avoiding routing
+function pointInPolygon(point: [number, number], polygon: [number, number][]): boolean {
+  if (!Array.isArray(polygon) || polygon.length < 3) return false;
+  const [py, px] = point;
+  let inside = false;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const [iy, ix] = polygon[i];
+    const [jy, jx] = polygon[j];
+    const intersect =
+      iy > py !== jy > py && px < ((jx - ix) * (py - iy)) / (jy - iy + 1e-12) + ix;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
 
-  // ==========================================================
-  // STATE
-  // ==========================================================
+function pointToSegKm(p: [number, number], a: [number, number], b: [number, number]): number {
+  const latScale = 111.32;
+  const lngScale = 111.32 * Math.cos((p[0] * Math.PI) / 180);
+  const px = p[1] * lngScale;
+  const py = p[0] * latScale;
+  const ax = a[1] * lngScale;
+  const ay = a[0] * latScale;
+  const bx = b[1] * lngScale;
+  const by = b[0] * latScale;
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  const t = Math.max(0, Math.min(1, lenSq > 0 ? ((px - ax) * dx + (py - ay) * dy) / lenSq : 0));
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+}
 
-  const [reports, setReports] =
-    useState<EmergencyReport[]>(
-      initialSimulation.reports
+function countPolylineHazardHits(
+  polyline: [number, number][],
+  hazardZones: HazardZone[],
+  roadBlocks: RoadBlock[]
+): number {
+  let hits = 0;
+  for (let i = 0; i < polyline.length - 1; i++) {
+    const p1 = polyline[i];
+    const p2 = polyline[i + 1];
+    const mid: [number, number] = [(p1[0] + p2[0]) / 2, (p1[1] + p2[1]) / 2];
+    for (const hz of hazardZones) {
+      if (pointInPolygon(p1, hz.polygon) || pointInPolygon(mid, hz.polygon)) hits += 3;
+    }
+    for (const rb of roadBlocks) {
+      if (pointToSegKm(rb.coords, p1, p2) <= 0.35) hits += 4;
+    }
+  }
+  return hits;
+}
+
+// Local multi-lingual NLP classification fallback (prevents "water entered floor" -> WATER_SHORTAGE bug offline too!)
+function classifyOfflineSos(rawText: string): { category: ReportCategory; severity: number; headcount: number } {
+  const normalized = rawText
+    .replace(/[۰-۹]/g, d => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/[٠-٩]/g, d => String(d.charCodeAt(0) - 0x0660));
+  const lower = normalized.toLowerCase();
+
+  const isLifeSafety =
+    /trapped|stranded|rescue|roof|rooftop|drown|boat|oxygen|cardiac|bleeding|ambulance|entered ground floor|phans|chhat|chat|kashti|bachao|پھنس|چھت|ڈوب|کشتی|آکسیجن|مریض/i.test(
+      normalized
     );
+  const isRoad = /road blocked|road submerged|underpass|landslide|rasta band|راستہ بند|سڑک بند/i.test(normalized);
+  const isHospital = /hospital full|icu full|haspatal|ہسپتال/i.test(normalized);
+  const isWater = /drinking water|clean water|water pipeline|saaf pani|peenay|ration|food|khana|پینے کا پانی|خوراک|راشن/i.test(normalized);
+  const isPower = /power|electricity|transformer|bijli|بجلی|ٹرانسفارمر/i.test(normalized);
 
-  const [hospitals, setHospitals] =
-    useState<Hospital[]>(
-      initialSimulation.hospitals
-    );
+  const category: ReportCategory = isLifeSafety
+    ? 'RESCUE_NEEDED'
+    : isRoad
+      ? 'ROAD_BLOCKED'
+      : isHospital
+        ? 'HOSPITAL_CAPACITY'
+        : isWater
+          ? 'WATER_SHORTAGE'
+          : isPower
+            ? 'POWER_OUTAGE'
+            : 'RESCUE_NEEDED';
 
-  const [hazardZones, setHazardZones] =
-    useState<HazardZone[]>(
-      initialSimulation.hazardZones
-    );
+  const hcMatch = normalized.match(/(\d+)\s*(people|persons|afrad|afraad|log|families|bachay|bache|افراد|لوگ|بچے)/i);
+  const headcount = hcMatch ? parseInt(hcMatch[1], 10) : category === 'RESCUE_NEEDED' ? 4 : 0;
+  const severity = category === 'RESCUE_NEEDED' ? 9 : 7;
 
-  const [roadBlocks, setRoadBlocks] =
-    useState<RoadBlock[]>(
-      initialSimulation.roadBlocks
-    );
+  return { category, severity, headcount };
+}
 
-  const [reliefHubs, setReliefHubs] =
-    useState<ReliefHub[]>(
-      initialSimulation.reliefHubs
-    );
+const CrisisContext = createContext<CrisisContextType | undefined>(undefined);
 
-  const [priorityZones, setPriorityZones] =
-    useState<PriorityZone[]>([]);
+export const CrisisProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const initialSimulation = createSimulatedCityData(defaultRegions[0]);
 
-  const [dispatchedUnits, setDispatchedUnits] =
-    useState<DispatchedUnit[]>([]);
+  const [reports, setReports] = useState<EmergencyReport[]>(initialSimulation.reports);
+  const [hospitals, setHospitals] = useState<Hospital[]>(initialSimulation.hospitals);
+  const [hazardZones, setHazardZones] = useState<HazardZone[]>(initialSimulation.hazardZones);
+  const [roadBlocks, setRoadBlocks] = useState<RoadBlock[]>(initialSimulation.roadBlocks);
+  const [reliefHubs, setReliefHubs] = useState<ReliefHub[]>(initialSimulation.reliefHubs);
+  const [priorityZones, setPriorityZones] = useState<PriorityZone[]>([]);
+  const [dispatchedUnits, setDispatchedUnits] = useState<DispatchedUnit[]>([]);
+  const [systemAlert, setSystemAlert] = useState<SystemAlert | null>(null);
 
-  const [systemAlert, setSystemAlert] =
-    useState<SystemAlert | null>(null);
+  const [activeRegion, setActiveRegion] = useState<Region>(defaultRegions[0]);
+  const [regions, setRegions] = useState<Region[]>(defaultRegions);
 
-  const [activeRegion, setActiveRegion] =
-    useState<Region>(defaultRegions[0]);
+  const [selectedReport, setSelectedReport] = useState<EmergencyReport | null>(null);
+  const [selectedHospital, setSelectedHospital] = useState<Hospital | null>(null);
+  const [selectedPriorityZone, setSelectedPriorityZone] = useState<PriorityZone | null>(null);
+  const [activeSafeRoute, setActiveSafeRoute] = useState<SafestRoute | null>(null);
+  const [highlightedCoords, setHighlightedCoords] = useState<[number, number] | null>(null);
 
-  const [regions, setRegions] =
-    useState<Region[]>(defaultRegions);
+  const [activeCategoryFilter, setActiveCategoryFilter] = useState<ReportCategory | 'ALL'>('ALL');
 
-  const [selectedReport, setSelectedReport] =
-    useState<EmergencyReport | null>(null);
-
-  const [selectedHospital, setSelectedHospital] =
-    useState<Hospital | null>(null);
-
-  const [selectedPriorityZone, setSelectedPriorityZone] =
-    useState<PriorityZone | null>(null);
-
-  const [activeSafeRoute, setActiveSafeRoute] =
-    useState<SafestRoute | null>(null);
-
-  const [highlightedCoords, setHighlightedCoords] =
-    useState<[number, number] | null>(null);
-
-  const [activeCategoryFilter, setActiveCategoryFilter] =
-    useState<ReportCategory | 'ALL'>('ALL');
-
-  const [layers, setLayers] = useState({
+  const [layers, setLayers] = useState<LayerState>({
     floods: true,
     hospitals: true,
-    roadBlocks: false, // Default off to declutter map
-    reliefHubs: false, // Default off to declutter map
+    roadBlocks: true,
+    reliefHubs: false,
     sosPins: true,
     safeRouteOverlay: true,
+    radarOverlay: true,
   });
 
-  const [latestIncomingSos, setLatestIncomingSos] =
-    useState<EmergencyReport | null>(null);
+  const [latestIncomingSos, setLatestIncomingSos] = useState<EmergencyReport | null>(null);
+  const clearLatestIncomingSos = useCallback(() => setLatestIncomingSos(null), []);
 
-  const clearLatestIncomingSos = useCallback(() => {
-    setLatestIncomingSos(null);
+  const [offlineQueueCount, setOfflineQueueCount] = useState<number>(() => readOfflineQueue().length);
+  const [latestDispatchNotice, setLatestDispatchNotice] = useState<DispatchedUnit | null>(null);
+
+  const [weather, setWeather] = useState<WeatherData | null>(null);
+  const [radar, setRadar] = useState<RadarData | null>(null);
+  const [weatherLoading, setWeatherLoading] = useState<boolean>(false);
+  const [intelLoading, setIntelLoading] = useState<boolean>(false);
+  const [simulatedMetrics, setSimulatedMetrics] = useState<SimulatedMetrics>(initialSimulation.metrics);
+
+  const [simulationRunning, setSimulationRunning] = useState<boolean>(false);
+  const [simulationStep, setSimulationStep] = useState<number>(0);
+  const [isConnectedToServer, setIsConnectedToServer] = useState<boolean>(false);
+
+  const intelRequestId = useRef(0);
+  const intelController = useRef<AbortController | null>(null);
+  const flushingRef = useRef(false);
+
+  // Flush queued offline SOS reports automatically when connectivity returns
+  const flushOfflineSosQueue = useCallback(async () => {
+    if (flushingRef.current) return;
+    const queue = readOfflineQueue();
+    if (queue.length === 0) return;
+
+    flushingRef.current = true;
+    const remaining: Array<Record<string, unknown>> = [];
+
+    for (const queuedItem of queue) {
+      try {
+        const res = await fetch(`${API_BASE}/api/reports`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(queuedItem),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data.success && data.report) {
+            const syncedReport: EmergencyReport = { ...data.report, syncStatus: 'SYNCED' };
+            setReports(prev => [
+              syncedReport,
+              ...prev.filter(r => r.id !== queuedItem.tempId && r.id !== syncedReport.id),
+            ]);
+            continue;
+          }
+        }
+        remaining.push(queuedItem);
+      } catch {
+        remaining.push(queuedItem);
+      }
+    }
+
+    writeOfflineQueue(remaining);
+    setOfflineQueueCount(remaining.length);
+    flushingRef.current = false;
   }, []);
 
-  const [weather, setWeather] =
-    useState<WeatherData | null>(null);
+  useEffect(() => {
+    const onOnline = () => {
+      void flushOfflineSosQueue();
+    };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, [flushOfflineSosQueue]);
 
-  const [radar, setRadar] =
-    useState<RadarData | null>(null);
-
-  const [weatherLoading, setWeatherLoading] =
-    useState<boolean>(false);
-
-  const [intelLoading, setIntelLoading] =
-    useState<boolean>(false);
-
-  const [simulatedMetrics, setSimulatedMetrics] =
-    useState<SimulatedMetrics>(
-      initialSimulation.metrics
-    );
-
-  const [simulationRunning, setSimulationRunning] =
-    useState<boolean>(false);
-
-  const [simulationStep, setSimulationStep] =
-    useState<number>(0);
-
-  const [isConnectedToServer, setIsConnectedToServer] =
-    useState<boolean>(false);
-
-  // ==========================================================
-  // REQUEST CONTROL
-  // ==========================================================
-
-  const intelRequestId =
-    useRef(0);
-
-  const intelController =
-    useRef<AbortController | null>(null);
-
-  // ==========================================================
-  // CITY INTELLIGENCE
-  // ==========================================================
-
+  // Fetch consolidated live region snapshot from backend
   const fetchCityIntel = useCallback(
-    async (
-      city: {
-        name: string;
-        lat: number;
-        lon: number;
-      }
-    ) => {
-      const requestId =
-        ++intelRequestId.current;
-
+    async (city: { name: string; lat: number; lon: number }) => {
+      const requestId = ++intelRequestId.current;
       intelController.current?.abort();
-
-      const controller =
-        new AbortController();
-
-      intelController.current =
-        controller;
-
+      const controller = new AbortController();
+      intelController.current = controller;
       setIntelLoading(true);
 
       try {
         const response = await fetch(
-          `${API_BASE}/api/live-data?regionId=${encodeURIComponent(
-            activeRegion.id
-          )}&lat=${city.lat}&lng=${city.lon}`,
-          {
-            signal: controller.signal,
-          }
+          `${API_BASE}/api/live-data?regionId=${encodeURIComponent(activeRegion.id)}&lat=${city.lat}&lng=${city.lon}`,
+          { signal: controller.signal }
         );
+        if (!response.ok) throw new Error(`City intelligence API returned ${response.status}`);
 
-        if (!response.ok) {
-          throw new Error(
-            `City intelligence API returned ${response.status}`
-          );
+        const payload = await response.json();
+        if (!payload.success || !payload.data) throw new Error('Invalid live-data payload');
+        if (requestId !== intelRequestId.current) return;
+
+        const data = payload.data;
+        const simulated = createSimulatedCityData(activeRegion);
+
+        setReports(data.reports || []);
+        setHospitals(data.hospitals?.length ? data.hospitals : simulated.hospitals);
+        setHazardZones(data.hazardZones?.length ? data.hazardZones : simulated.hazardZones);
+        setRoadBlocks(data.roadBlocks?.length ? data.roadBlocks : simulated.roadBlocks);
+        setReliefHubs(data.reliefHubs?.length ? data.reliefHubs : simulated.reliefHubs);
+        setPriorityZones(data.priorityZones || []);
+        if (Array.isArray(data.dispatchedUnits) && data.dispatchedUnits.length > 0) {
+          setDispatchedUnits(data.dispatchedUnits);
         }
-
-        const payload =
-          await response.json();
-
-        if (
-          !payload.success ||
-          !payload.data
-        ) {
-          throw new Error(
-            'City intelligence API returned an invalid payload'
-          );
-        }
-
-        if (
-          requestId !== intelRequestId.current
-        ) {
-          return;
-        }
-
-        const data =
-          payload.data;
-
-        const simulated =
-          createSimulatedCityData(activeRegion);
-
-        // ------------------------------------------------------
-        // Backend / live data
-        // ------------------------------------------------------
-
-        setReports(
-          data.reports || []
-        );
-
-        setHospitals(
-          data.hospitals?.length
-            ? data.hospitals
-            : simulated.hospitals
-        );
-
-        setHazardZones(
-          data.hazardZones?.length
-            ? data.hazardZones
-            : simulated.hazardZones
-        );
-
-        setRoadBlocks(
-          data.roadBlocks?.length
-            ? data.roadBlocks
-            : simulated.roadBlocks
-        );
-
-        setReliefHubs(
-          data.reliefHubs?.length
-            ? data.reliefHubs
-            : simulated.reliefHubs
-        );
-
-        setPriorityZones(
-          data.priorityZones || []
-        );
-
-        setDispatchedUnits(
-          data.dispatchedUnits || []
-        );
-
-        setSystemAlert(
-          data.disasterAlert || null
-        );
-
-        // IMPORTANT:
-        // Weather is controlled by Open-Meteo.
-        // Do not overwrite it with backend/simulation weather.
-
-        setRadar(
-          data.radar || null
-        );
-      } catch (error: any) {
-        if (error?.name !== 'AbortError') {
-          console.warn(
-            'Failed to fetch city intelligence:',
-            error
-          );
+        setSystemAlert(data.disasterAlert || null);
+        setRadar(data.radar || null);
+      } catch (error: unknown) {
+        if ((error as { name?: string })?.name !== 'AbortError') {
+          console.warn('Failed to fetch city intelligence:', error);
         }
       } finally {
-        if (
-          requestId === intelRequestId.current
-        ) {
+        if (requestId === intelRequestId.current) {
           setIntelLoading(false);
         }
       }
     },
-    [activeRegion.id, activeRegion]
+    [activeRegion]
   );
 
-  // ==========================================================
-  // RESET REGION DATA
-  // ==========================================================
-
+  // Region switch initializer
   useEffect(() => {
-    const simulated =
-      createSimulatedCityData(activeRegion);
-
-    setReports(
-      simulated.reports
-    );
-
-    setHospitals(
-      simulated.hospitals
-    );
-
-    setHazardZones(
-      simulated.hazardZones
-    );
-
-    setRoadBlocks(
-      simulated.roadBlocks
-    );
-
-    setReliefHubs(
-      simulated.reliefHubs
-    );
-
-    // Weather comes from Open-Meteo.
+    const simulated = createSimulatedCityData(activeRegion);
+    setReports(simulated.reports);
+    setHospitals(simulated.hospitals);
+    setHazardZones(simulated.hazardZones);
+    setRoadBlocks(simulated.roadBlocks);
+    setReliefHubs(simulated.reliefHubs);
     setWeather(null);
-
     setPriorityZones([]);
-
-    setDispatchedUnits([]);
-
-    setSimulatedMetrics(
-      simulated.metrics
-    );
-
+    setSimulatedMetrics(simulated.metrics);
     setSelectedReport(null);
-
     setSelectedHospital(null);
-
     setSelectedPriorityZone(null);
-
     setActiveSafeRoute(null);
   }, [activeRegion]);
 
-  // ==========================================================
-  // LOAD REGIONS
-  // ==========================================================
-
+  // Load regions list
   useEffect(() => {
     fetch(`${API_BASE}/api/regions`)
       .then(res => {
-        if (!res.ok) {
-          throw new Error(
-            'Regions API unavailable'
-          );
-        }
-
+        if (!res.ok) throw new Error('Regions API unavailable');
         return res.json();
       })
       .then(payload => {
-        if (
-          !payload.success ||
-          !Array.isArray(payload.data) ||
-          payload.data.length === 0
-        ) {
-          throw new Error(
-            'Regions API returned no locations'
-          );
-        }
-
-        setRegions(
-          payload.data
-        );
-
-        const selectedRegion =
-          payload.data.find(
-            (region: Region) =>
-              region.id === activeRegion.id
-          );
-
-        if (selectedRegion) {
-          setActiveRegion(
-            selectedRegion
-          );
+        if (payload.success && Array.isArray(payload.data) && payload.data.length > 0) {
+          setRegions(payload.data);
+          const selected = payload.data.find((r: Region) => r.id === activeRegion.id);
+          if (selected) setActiveRegion(selected);
         }
       })
-      .catch(error =>
-        console.warn(
-          'Failed to load live regions:',
-          error
-        )
-      );
+      .catch(err => console.warn('Using built-in regions catalog:', err));
   }, []);
 
-  // ==========================================================
-  // REAL WEATHER — OPEN-METEO
-  // ==========================================================
-
+  // Weather & Copernicus GloFAS Streamflow Fetcher
   const refreshWeather = useCallback(async () => {
-  if (!activeRegion?.center) {
-    return;
-  }
+    if (!activeRegion?.center) return;
+    setWeatherLoading(true);
 
-  setWeatherLoading(true);
+    try {
+      const [lat, lng] = activeRegion.center;
+      const url =
+        `${WEATHER_API}?latitude=${lat}&longitude=${lng}` +
+        `&current=temperature_2m,relative_humidity_2m,precipitation,wind_speed_10m,wind_gusts_10m,weather_code,is_day&timezone=auto`;
 
-  try {
-    const [lat, lng] = activeRegion.center;
+      const [weatherRes, floodRes] = await Promise.all([
+        fetch(url),
+        fetch(`https://flood-api.open-meteo.com/v1/flood?latitude=${lat}&longitude=${lng}&daily=river_discharge&forecast_days=1`).catch(() => null),
+      ]);
 
-    const url =
-      `${WEATHER_API}` +
-      `?latitude=${lat}` +
-      `&longitude=${lng}` +
-      `&current=` +
-      `temperature_2m,` +
-      `relative_humidity_2m,` +
-      `precipitation,` +
-      `wind_speed_10m,` +
-      `wind_gusts_10m,` +
-      `weather_code,` +
-      `is_day` +
-      `&timezone=auto`;
+      if (!weatherRes.ok) throw new Error(`Open-Meteo returned ${weatherRes.status}`);
+      const data = await weatherRes.json();
+      if (!data.current) throw new Error('No current weather');
 
-    const [weatherRes, floodRes] = await Promise.all([
-      fetch(url),
-      fetch(`https://flood-api.open-meteo.com/v1/flood?latitude=${lat}&longitude=${lng}&daily=river_discharge&forecast_days=1`).catch(() => null)
-    ]);
-
-    if (!weatherRes.ok) {
-      throw new Error(`Open-Meteo returned ${weatherRes.status}`);
-    }
-
-    const data = await weatherRes.json();
-
-    if (!data.current) {
-      throw new Error("Open-Meteo returned no current weather");
-    }
-
-    let riverDischargeM3s: number | undefined = undefined;
-    if (floodRes && floodRes.ok) {
-      try {
-        const floodData = await floodRes.json();
-        const discharge = floodData.daily?.river_discharge?.[0];
-        if (typeof discharge === 'number') {
-          riverDischargeM3s = Math.round(discharge * 10) / 10;
-        }
-      } catch (e) {
-        // Fallback
-      }
-    }
-
-    const current = data.current;
-    const isDay = current.is_day !== undefined 
-      ? current.is_day === 1 
-      : (new Date().getHours() >= 6 && new Date().getHours() < 19);
-
-    const decodeWeather = (code: number, day: boolean) => {
-      if (code === 0) return day ? 'Clear Sky' : 'Clear Night';
-      if (code === 1) return day ? 'Mainly Clear' : 'Mainly Clear Night';
-      if (code === 2) return day ? 'Partly Cloudy' : 'Partly Cloudy Night';
-      if (code === 3) return 'Overcast';
-      if (code === 45 || code === 48) return 'Dense Fog';
-      if (code >= 51 && code <= 55) return 'Drizzle';
-      if (code >= 61 && code <= 63) return 'Moderate Rain';
-      if (code === 65) return 'Heavy Monsoon Rain';
-      if (code >= 71 && code <= 77) return 'Snow Fall';
-      if (code >= 80 && code <= 82) return day ? 'Rain Showers' : 'Night Rain Showers';
-      if (code >= 95 && code <= 99) return 'Thunderstorm Alert';
-      return day ? 'Cloudy' : 'Cloudy Night';
-    };
-
-    const condition = decodeWeather(current.weather_code ?? 0, isDay);
-    const precipitation = current.precipitation ?? 0;
-    const windGusts = current.wind_gusts_10m ?? 0;
-
-    const realWeather: WeatherData = {
-      temperature: current.temperature_2m,
-      humidity: current.relative_humidity_2m,
-      precipitation,
-      windSpeed: current.wind_speed_10m,
-      windGusts,
-      weatherCode: current.weather_code,
-      condition,
-      isDay,
-      time: current.time,
-      riverDischargeM3s,
-      flightFeasibility: (windGusts > 45 || precipitation > 15) ? 'RESTRICTED' : (!isDay && precipitation > 2) ? 'CAUTION' : (windGusts > 30 || precipitation > 5) ? 'CAUTION' : 'CLEAR',
-      floodRiskLevel: (precipitation ?? 0) >= 10 ? 'HIGH' : (precipitation ?? 0) >= 2 ? 'MODERATE' : 'LOW',
-    };
-
-    setWeather(realWeather);
-
-    console.log("🌦️ REAL WEATHER & GLOFAS RIVER FLOW:", realWeather);
-  } catch (error) {
-    console.warn("Failed to fetch real weather:", error);
-  } finally {
-    setWeatherLoading(false);
-  }
-}, [activeRegion]);
-
-  // ==========================================================
-  // REAL EARTHQUAKES — USGS
-  // ==========================================================
-
-  const fetchRealEarthquakes =
-    useCallback(async () => {
-      try {
-        const res =
-          await fetch(EARTHQUAKE_API);
-
-        if (!res.ok) {
-          throw new Error(
-            `USGS returned ${res.status}`
-          );
-        }
-
-        const data =
-          await res.json();
-
-        const earthquakes =
-          (data.features || [])
-            .map((feature: any) => {
-              const magnitude =
-                feature.properties?.mag ?? 0;
-
-              const coordinates =
-                feature.geometry?.coordinates || [];
-
-              return {
-                id:
-                  feature.id,
-
-                type:
-                  'earthquake',
-
-                title:
-                  feature.properties?.place ||
-                  'Earthquake',
-
-                magnitude,
-
-                latitude:
-                  coordinates[1],
-
-                longitude:
-                  coordinates[0],
-
-                depth:
-                  coordinates[2],
-
-                timestamp:
-                  feature.properties?.time,
-
-                url:
-                  feature.properties?.url,
-
-                severity:
-                  magnitude >= 6
-                    ? 'critical'
-                    : magnitude >= 4
-                      ? 'high'
-                      : 'medium',
-              };
-            });
-
-        console.log(
-          '🌍 REAL EARTHQUAKES:',
-          earthquakes
-        );
-
-        return earthquakes;
-      } catch (error) {
-        console.warn(
-          'Failed to fetch USGS earthquakes:',
-          error
-        );
-
-        return [];
-      }
-    }, []);
-
-  // ==========================================================
-  // WEATHER AUTO REFRESH
-  // ==========================================================
-
-  useEffect(() => {
-    refreshWeather();
-
-    const interval =
-      setInterval(
-        refreshWeather,
-        120000
-      );
-
-    return () =>
-      clearInterval(interval);
-  }, [refreshWeather]);
-
-  // ==========================================================
-  // EARTHQUAKE AUTO REFRESH
-  // ==========================================================
-
-  useEffect(() => {
-    fetchRealEarthquakes();
-
-    const interval =
-      setInterval(
-        fetchRealEarthquakes,
-        120000
-      );
-
-    return () =>
-      clearInterval(interval);
-  }, [fetchRealEarthquakes]);
-
-  // ==========================================================
-  // LIVE CITY DATA REFRESH
-  // ==========================================================
-
-  useEffect(() => {
-    const [
-      lat,
-      lon,
-    ] = activeRegion.center;
-
-    let cancelled =
-      false;
-
-    const refreshLiveData =
-      () => {
-        fetchCityIntel({
-          name: activeRegion.name,
-          lat,
-          lon,
-        }).catch(error => {
-          if (!cancelled) {
-            console.warn(
-              'Failed to refresh live city intelligence:',
-              error
-            );
+      let riverDischargeM3s: number | undefined;
+      if (floodRes && floodRes.ok) {
+        try {
+          const floodData = await floodRes.json();
+          const discharge = floodData.daily?.river_discharge?.[0];
+          if (typeof discharge === 'number') {
+            riverDischargeM3s = Math.round(discharge * 10) / 10;
           }
-        });
+        } catch {
+          // Optional GloFAS enrichment
+        }
+      }
+
+      const current = data.current;
+      const isDay =
+        current.is_day !== undefined
+          ? current.is_day === 1
+          : new Date().getHours() >= 6 && new Date().getHours() < 19;
+
+      const decodeWeather = (code: number, day: boolean) => {
+        if (code === 0) return day ? 'Clear Sky' : 'Clear Night';
+        if (code === 1) return day ? 'Mainly Clear' : 'Mainly Clear Night';
+        if (code === 2) return day ? 'Partly Cloudy' : 'Partly Cloudy Night';
+        if (code === 3) return 'Overcast';
+        if (code === 45 || code === 48) return 'Dense Fog';
+        if (code >= 51 && code <= 55) return 'Drizzle';
+        if (code >= 61 && code <= 63) return 'Moderate Rain';
+        if (code === 65) return 'Heavy Monsoon Rain';
+        if (code >= 71 && code <= 77) return 'Snow Fall';
+        if (code >= 80 && code <= 82) return day ? 'Rain Showers' : 'Night Rain Showers';
+        if (code >= 95 && code <= 99) return 'Thunderstorm Alert';
+        return day ? 'Cloudy' : 'Cloudy Night';
       };
 
+      const precipitation = current.precipitation ?? 0;
+      const windGusts = current.wind_gusts_10m ?? 0;
+
+      setWeather({
+        temperature: current.temperature_2m,
+        humidity: current.relative_humidity_2m,
+        precipitation,
+        windSpeed: current.wind_speed_10m,
+        windGusts,
+        weatherCode: current.weather_code,
+        condition: decodeWeather(current.weather_code ?? 0, isDay),
+        isDay,
+        time: current.time,
+        riverDischargeM3s,
+        flightFeasibility:
+          windGusts > 45 || precipitation > 15
+            ? 'RESTRICTED'
+            : !isDay && precipitation > 2
+              ? 'CAUTION'
+              : windGusts > 30 || precipitation > 5
+                ? 'CAUTION'
+                : 'CLEAR',
+        floodRiskLevel: precipitation >= 10 ? 'HIGH' : precipitation >= 2 ? 'MODERATE' : 'LOW',
+      });
+    } catch (error) {
+      console.warn('Weather fetch note:', error);
+    } finally {
+      setWeatherLoading(false);
+    }
+  }, [activeRegion]);
+
+  useEffect(() => {
+    void refreshWeather();
+    const interval = setInterval(refreshWeather, 120000);
+    return () => clearInterval(interval);
+  }, [refreshWeather]);
+
+  useEffect(() => {
+    const [lat, lon] = activeRegion.center;
+    let cancelled = false;
+    const refreshLiveData = () => {
+      fetchCityIntel({ name: activeRegion.name, lat, lon }).catch(err => {
+        if (!cancelled) console.warn('Live city refresh note:', err);
+      });
+    };
     refreshLiveData();
-
-    const interval =
-      setInterval(
-        refreshLiveData,
-        30000
-      );
-
+    const interval = setInterval(refreshLiveData, 45000);
     return () => {
       cancelled = true;
       clearInterval(interval);
     };
-  }, [
-    activeRegion,
-    fetchCityIntel,
-  ]);
+  }, [activeRegion, fetchCityIntel]);
 
-  // ==========================================================
-  // SSE COMMUNITY REPORTS
-  // ==========================================================
+  const toggleLayer = useCallback((layerKey: keyof LayerState) => {
+    setLayers(prev => ({ ...prev, [layerKey]: !prev[layerKey] }));
+  }, []);
 
+  const enableRadarLayer = useCallback(() => {
+    setLayers(prev => ({ ...prev, radarOverlay: true }));
+  }, []);
+
+  // Bi-directional Socket.IO Wire
   useEffect(() => {
-    const [
-      lat,
-      lon,
-    ] = activeRegion.center;
-
-    const stream =
-      new EventSource(
-        `${API_BASE}/api/reports/stream?lat=${lat}&lon=${lon}`
-      );
-
-    stream.onmessage =
-      event => {
-        try {
-          const report =
-            JSON.parse(
-              event.data
-            ) as EmergencyReport;
-
-          setReports(
-            previous =>
-              previous.some(
-                item =>
-                  item.id === report.id
-              )
-                ? previous
-                : [
-                    report,
-                    ...previous,
-                  ]
-          );
-        } catch (error) {
-          console.warn(
-            'Invalid SSE report:',
-            error
-          );
-        }
-      };
-
-    stream.onerror =
-      () => {
-        stream.close();
-      };
-
-    return () =>
-      stream.close();
-  }, [activeRegion]);
-
-  // ==========================================================
-  // LAYER TOGGLE
-  // ==========================================================
-
-  const toggleLayer =
-    (
-      layerKey: keyof typeof layers
-    ) => {
-      setLayers(
-        prev => ({
-          ...prev,
-          [layerKey]:
-            !prev[layerKey],
-        })
-      );
-    };
-
-  // ==========================================================
-  // WEBSOCKET
-  // ==========================================================
-
-  useEffect(() => {
-    let socket: Socket | null =
-      null;
+    let socket: Socket | null = null;
 
     try {
-      socket =
-        io(API_BASE, {
-          reconnectionAttempts: 5,
-          timeout: 2000,
-        });
+      socket = io(API_BASE, {
+        reconnectionAttempts: 8,
+        timeout: 4000,
+      });
+
+      socket.on('connect', () => {
+        setIsConnectedToServer(true);
+        void flushOfflineSosQueue();
+      });
+
+      socket.on('disconnect', () => {
+        setIsConnectedToServer(false);
+      });
+
+      socket.on('initial_state', data => {
+        if (data?.disasterAlert) setSystemAlert(data.disasterAlert);
+        if (Array.isArray(data?.dispatchedUnits)) setDispatchedUnits(data.dispatchedUnits);
+      });
+
+      socket.on('new_report', (newRep: EmergencyReport) => {
+        const synced: EmergencyReport = { ...newRep, syncStatus: 'SYNCED' };
+        setLatestIncomingSos(synced);
+        setReports(prev => (prev.some(r => r.id === synced.id) ? prev : [synced, ...prev]));
+      });
+
+      socket.on('hospital_update', (updatedHosp: Hospital) => {
+        setHospitals(prev => prev.map(h => (h.id === updatedHosp.id ? updatedHosp : h)));
+      });
+
+      socket.on('priority_update', (zones: PriorityZone[]) => {
+        setPriorityZones(zones);
+      });
+
+      socket.on('dispatch_confirmed', (newDispatch: DispatchedUnit) => {
+        setLatestDispatchNotice(newDispatch);
+        setDispatchedUnits(prev =>
+          prev.some(unit => unit.id === newDispatch.id) ? prev : [newDispatch, ...prev]
+        );
+      });
 
       socket.on(
-        'connect',
-        () => {
-          setIsConnectedToServer(
-            true
-          );
-        }
-      );
-
-      socket.on(
-        'disconnect',
-        () => {
-          setIsConnectedToServer(
-            false
-          );
-        }
-      );
-
-      socket.on(
-        'initial_state',
-        (data) => {
-          if (
-            data?.disasterAlert
-          ) {
-            setSystemAlert(
-              data.disasterAlert
+        'report_dispatched',
+        (payload: { reportId?: string | null; dispatch: DispatchedUnit }) => {
+          if (payload?.dispatch) {
+            setLatestDispatchNotice(payload.dispatch);
+            setReports(prev =>
+              prev.map(r => {
+                if (payload.reportId && r.id === payload.reportId) {
+                  return {
+                    ...r,
+                    dispatched: true,
+                    dispatchedUnitName: payload.dispatch.unitName,
+                    dispatchedEtaMin: payload.dispatch.etaMin,
+                  };
+                }
+                return r;
+              })
             );
           }
         }
       );
 
-      socket.on(
-        'new_report',
-        (
-          newRep: EmergencyReport
-        ) => {
-          setLatestIncomingSos(newRep);
-          setReports(
-            prev =>
-              prev.some(
-                r =>
-                  r.id === newRep.id
-              )
-                ? prev
-                : [
-                    newRep,
-                    ...prev,
-                  ]
-          );
-        }
-      );
-
-      socket.on(
-        'hospital_update',
-        (
-          updatedHosp: Hospital
-        ) => {
-          setHospitals(
-            prev =>
-              prev.map(
-                h =>
-                  h.id === updatedHosp.id
-                    ? updatedHosp
-                    : h
-              )
-          );
-        }
-      );
-
-      socket.on(
-        'priority_update',
-        (
-          zones: PriorityZone[]
-        ) => {
-          setPriorityZones(
-            zones
-          );
-        }
-      );
-
-      socket.on(
-        'dispatch_confirmed',
-        (
-          newDispatch: DispatchedUnit
-        ) => {
-          setDispatchedUnits(
-            prev =>
-              prev.some(
-                unit =>
-                  unit.id === newDispatch.id
-              )
-                ? prev
-                : [
-                    newDispatch,
-                    ...prev,
-                  ]
-          );
-        }
-      );
-
-      socket.on(
-        'system_alert',
-        (
-          alert: SystemAlert
-        ) => {
-          setSystemAlert(
-            alert
-          );
-        }
-      );
-
-      socket.on(
-        'simulation_started',
-        () => {
-          setSimulationRunning(
-            true
-          );
-
-          setSimulationStep(
-            1
-          );
-        }
-      );
-
-      socket.on(
-        'simulation_step',
-        (data) => {
-          if (
-            typeof data?.step === 'number'
-          ) {
-            setSimulationStep(
-              data.step
-            );
-          }
-        }
-      );
-
-      socket.on(
-        'simulation_completed',
-        () => {
-          setSimulationRunning(
-            false
-          );
-        }
-      );
-
-      socket.on(
-        'state_reset',
-        () => {
-          const simulated =
-            createSimulatedCityData(
-              activeRegion
-            );
-
-          setReports(
-            simulated.reports
-          );
-
-          setHospitals(
-            simulated.hospitals
-          );
-
-          setHazardZones(
-            simulated.hazardZones
-          );
-
-          setRoadBlocks(
-            simulated.roadBlocks
-          );
-
-          setReliefHubs(
-            simulated.reliefHubs
-          );
-
-          setPriorityZones(
-            []
-          );
-
-          setDispatchedUnits(
-            []
-          );
-
-          setSimulatedMetrics(
-            simulated.metrics
-          );
-
-          setSimulationRunning(
-            false
-          );
-
-          setSimulationStep(
-            0
-          );
-
-          setActiveSafeRoute(
-            null
-          );
-
-          // Get fresh real weather after reset.
-          setWeather(null);
-        }
-      );
+      socket.on('system_alert', (alert: SystemAlert) => setSystemAlert(alert));
+      socket.on('simulation_started', () => {
+        setSimulationRunning(true);
+        setSimulationStep(1);
+      });
+      socket.on('simulation_step', data => {
+        if (typeof data?.step === 'number') setSimulationStep(data.step);
+      });
+      socket.on('simulation_completed', () => setSimulationRunning(false));
     } catch (err) {
-      console.warn(
-        'Socket connection deferred:',
-        err
-      );
+      console.warn('Socket connection deferred:', err);
     }
 
     return () => {
-      if (socket) {
-        socket.disconnect();
-      }
-
-      setIsConnectedToServer(
-        false
-      );
+      if (socket) socket.disconnect();
+      setIsConnectedToServer(false);
     };
-  }, []);
+  }, [flushOfflineSosQueue]);
 
-  // ==========================================================
-  // SUBMIT CITIZEN REPORT
-  // ==========================================================
+  // Citizen SOS Submission with Offline Store-and-Forward Queue
+  const submitCitizenReport = useCallback(
+    async (
+      text: string,
+      coords?: [number, number],
+      phone?: string,
+      citizenName?: string,
+      isLiveGps?: boolean,
+      accuracyMeters?: number,
+      visionAssessment?: unknown,
+      imageAttached?: boolean
+    ): Promise<EmergencyReport> => {
+      const resolvedCoords: [number, number] = coords || activeRegion?.center || [33.65, 73.06];
+      const payload = {
+        rawText: text.trim(),
+        coords: resolvedCoords,
+        callerPhone: phone,
+        citizenName,
+        isLiveGps: !!isLiveGps,
+        accuracyMeters,
+        visionAssessment,
+        imageAttached: !!imageAttached,
+      };
 
-  const submitCitizenReport =
-    useCallback(
-      async (
-        text: string,
-        coords?: [number, number],
-        phone?: string,
-        citizenName?: string,
-        isLiveGps?: boolean,
-        accuracyMeters?: number
-      ): Promise<EmergencyReport> => {
-        try {
-          const res =
-            await fetch(
-              `${API_BASE}/api/reports`,
-              {
-                method: 'POST',
+      try {
+        const res = await fetch(`${API_BASE}/api/reports`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
 
-                headers: {
-                  'Content-Type':
-                    'application/json',
-                },
+        if (!res.ok) throw new Error(`Report API returned ${res.status}`);
+        const data = await res.json();
 
-                body: JSON.stringify({
-                  rawText: text,
-                  coords,
-                  callerPhone: phone,
-                  citizenName,
-                  isLiveGps: !!isLiveGps,
-                  accuracyMeters,
-                }),
-              }
-            );
-
-          if (!res.ok) {
-            throw new Error(
-              `Report API returned ${res.status}`
-            );
-          }
-
-          const data =
-            await res.json();
-
-          if (data.success) {
-            setLatestIncomingSos(data.report);
-            setReports(
-              prev =>
-                prev.some(
-                  r =>
-                    r.id === data.report.id
-                )
-                  ? prev
-                  : [
-                      data.report,
-                      ...prev,
-                    ]
-            );
-
-            if (
-              data.updatedPriorityZones
-            ) {
-              setPriorityZones(
-                data.updatedPriorityZones
-              );
-            }
-
-            return data.report;
-          }
-
-          throw new Error(
-            data.error ||
-            'Failed to submit report'
+        if (data.success && data.report) {
+          const syncedReport: EmergencyReport = { ...data.report, syncStatus: 'SYNCED' };
+          setLatestIncomingSos(syncedReport);
+          setReports(prev =>
+            prev.some(r => r.id === syncedReport.id) ? prev : [syncedReport, ...prev]
           );
-        } catch (error) {
-          console.warn(
-            'Live backend unavailable or starting up, committing to resilient local state:',
-            error
-          );
-
-          // Graceful resilient fallback: register report locally so user never gets blocked
-          const resolvedCoords: [number, number] = coords || [33.65, 73.06];
-          const lower = text.toLowerCase();
-          const isUrgent =
-            lower.includes('urgent') ||
-            lower.includes('trapped') ||
-            lower.includes('phans');
-
-          const category: ReportCategory =
-            lower.includes('road') || lower.includes('blocked')
-              ? 'ROAD_BLOCKED'
-              : lower.includes('power') || lower.includes('bijli')
-              ? 'POWER_OUTAGE'
-              : lower.includes('water') || lower.includes('paani')
-              ? 'WATER_SHORTAGE'
-              : lower.includes('hospital') || lower.includes('bed')
-              ? 'HOSPITAL_CAPACITY'
-              : 'RESCUE_NEEDED';
-
-          const fallbackReport: EmergencyReport = {
-            id: `rep_sos_${Date.now()}`,
-            category,
-            severity: isUrgent || isLiveGps ? 9 : 6,
-            headcount: 4,
-            locationName: citizenName
-              ? `Live SOS (${citizenName})`
-              : `Field SOS (${resolvedCoords[0].toFixed(3)}, ${resolvedCoords[1].toFixed(3)})`,
-            rawText: text.trim(),
-            title: `${category.replace('_', ' ')}: ${text.trim().substring(0, 48)}...`,
-            description: text.trim(),
-            coords: resolvedCoords,
-            timestamp: new Date().toISOString(),
-            status: 'VERIFIED',
-            source: isLiveGps ? 'CITIZEN_LIVE_GPS' : 'CITIZEN_SOS',
-            needs: ['Field Assessment Team', 'Rescue Support'],
-            callerPhone: phone || '+92 300 1234567',
-            citizenName,
-            isLiveGps: !!isLiveGps,
-            accuracyMeters,
-          };
-
-          setReports(prev => [fallbackReport, ...prev]);
-          return fallbackReport;
+          if (data.updatedPriorityZones) setPriorityZones(data.updatedPriorityZones);
+          return syncedReport;
         }
-      },
-      []
-    );
+        throw new Error(data.error || 'Report submission failed');
+      } catch (error) {
+        console.warn('Network unreachable — storing SOS in offline resilient queue:', error);
 
-  // ==========================================================
-  // SAFE ROUTE
-  // ==========================================================
+        const tempId = `rep_offline_${Date.now()}`;
+        const queue = readOfflineQueue();
+        queue.push({ ...payload, tempId, queuedAt: new Date().toISOString() });
+        writeOfflineQueue(queue);
+        setOfflineQueueCount(queue.length);
 
-  // Real-time EOC Hospital Bed Reservation Action
-  const reserveHospitalBed = useCallback((hospitalId: string) => {
+        const { category, severity, headcount } = classifyOfflineSos(text);
+        const offlineReport: EmergencyReport = {
+          id: tempId,
+          category,
+          severity: isLiveGps ? Math.max(9, severity) : severity,
+          headcount,
+          locationName: citizenName
+            ? `Offline SOS — ${citizenName} (${resolvedCoords[0].toFixed(4)}, ${resolvedCoords[1].toFixed(4)})`
+            : `Offline GPS Beacon (${resolvedCoords[0].toFixed(4)}, ${resolvedCoords[1].toFixed(4)})`,
+          rawText: text.trim(),
+          title: `${category.replace(/_/g, ' ')}: ${text.trim().substring(0, 56)}`,
+          description: text.trim(),
+          coords: resolvedCoords,
+          timestamp: new Date().toISOString(),
+          status: 'QUEUED_OFFLINE',
+          source: isLiveGps ? 'CITIZEN_LIVE_GPS' : 'CITIZEN_SOS',
+          needs: category === 'RESCUE_NEEDED' ? ['Rescue 1122 Jet-Boat', 'Paramedic Crew'] : ['Field Assessment Squad'],
+          callerPhone: phone || '+92 300 0000000',
+          citizenName,
+          isLiveGps: !!isLiveGps,
+          accuracyMeters,
+          imageAttached: !!imageAttached,
+          visionAssessment,
+          syncStatus: 'QUEUED_OFFLINE',
+        };
+
+        setReports(prev => [offlineReport, ...prev]);
+        return offlineReport;
+      }
+    },
+    [activeRegion]
+  );
+
+  // Server-Synced Hospital Bed Reservation
+  const reserveHospitalBed = useCallback(async (hospitalId: string) => {
+    // Optimistic update
     setHospitals(prev =>
       prev.map(h => {
         if (h.id === hospitalId) {
           const newOccupied = Math.min(h.totalBeds, (h.occupiedBeds || 0) + 1);
           const newIcu = Math.max(0, (h.icuAvailable || 0) - 1);
-          const newCap = Math.min(100, Math.round((newOccupied / (h.totalBeds || 1)) * 100));
+          const newCap = Math.min(100, Math.round((newOccupied / Math.max(1, h.totalBeds)) * 100));
           return {
             ...h,
             occupiedBeds: newOccupied,
             icuAvailable: newIcu,
             capacity: newCap,
-            status: newCap >= 85 ? 'OVERLOADED' : newCap >= 70 ? 'WARNING' : 'NORMAL'
+            status: newCap >= 85 ? 'OVERLOADED' : newCap >= 70 ? 'WARNING' : 'NORMAL',
           };
         }
         return h;
       })
     );
-  }, []);
 
-  // Periodic subtle EOC Telemetry Heartbeat (simulates live triage stream)
-  useEffect(() => {
-    const timer = setInterval(() => {
-      setHospitals(prev => {
-        if (!prev || prev.length === 0) return prev;
-        const randIdx = Math.floor(Math.random() * prev.length);
-        return prev.map((h, i) => {
-          if (i === randIdx) {
-            const delta = Math.random() > 0.5 ? 1 : -1;
-            const newOccupied = Math.max(10, Math.min(h.totalBeds - 2, (h.occupiedBeds || 50) + delta));
-            const newCap = Math.min(100, Math.round((newOccupied / (h.totalBeds || 1)) * 100));
-            return {
-              ...h,
-              occupiedBeds: newOccupied,
-              capacity: newCap,
-              status: newCap >= 85 ? 'OVERLOADED' : newCap >= 70 ? 'WARNING' : 'NORMAL'
-            };
-          }
-          return h;
-        });
+    try {
+      await fetch(`${API_BASE}/api/hospitals/${encodeURIComponent(hospitalId)}/reserve`, {
+        method: 'POST',
+        headers: getAuthHeaders(),
       });
-    }, 20000);
-    return () => clearInterval(timer);
+    } catch (err) {
+      console.warn('Hospital bed reservation synced locally (server offline):', err);
+    }
   }, []);
 
-  // ==========================================================
-  // SAFE ROUTE (Strictly Snapped to Real Roads via OSRM)
-  // ==========================================================
+  // Polygon & Roadblock Intersection Safe Route Solver
+  const calculateSafeRoute = useCallback(
+    async (startCoords?: [number, number], hospitalId?: string): Promise<SafestRoute> => {
+      try {
+        const res = await fetch(`${API_BASE}/api/route/calculate`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            startCoords,
+            hospitalId,
+            hospitals,
+            regionId: activeRegion?.id,
+          }),
+        });
 
-  const calculateSafeRoute =
-    useCallback(
-      async (
-        startCoords?: [number, number],
-        hospitalId?: string
-      ): Promise<SafestRoute> => {
-        try {
-          const res =
-            await fetch(
-              `${API_BASE}/api/route/calculate`,
-              {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({
-                  startCoords,
-                  hospitalId,
-                  hospitals,
-                  regionId: activeRegion?.id
-                }),
-              }
-            );
+        if (!res.ok) throw new Error(`Routing API returned ${res.status}`);
+        const data = await res.json();
 
-          if (!res.ok) {
-            throw new Error(
-              `Routing API returned ${res.status}`
-            );
-          }
+        if (data.success && data.route?.safePath?.length > 2) {
+          setActiveSafeRoute(data.route);
+          return data.route;
+        }
+        throw new Error(data.error || 'Routing failed');
+      } catch (err) {
+        console.warn('Backend routing unavailable, running client polygon-safe OSRM solver:', err);
 
-          const data = await res.json();
+        const targetHospital =
+          (hospitalId ? hospitals.find(h => h.id === hospitalId) : null) ||
+          hospitals.find(h => h.status !== 'OVERLOADED') ||
+          hospitals[0];
 
-          if (
-            data.success &&
-            data.route &&
-            data.route.safePath &&
-            data.route.safePath.length > 5
-          ) {
-            setActiveSafeRoute(data.route);
-            return data.route;
-          }
+        const dest: [number, number] = targetHospital?.coords || activeRegion.center;
+        const activeRep = reports.find(r => Array.isArray(r.coords) && r.coords.length === 2);
+        const start: [number, number] =
+          startCoords && startCoords.length === 2
+            ? startCoords
+            : activeRep
+              ? activeRep.coords
+              : [dest[0] - 0.022, dest[1] - 0.015];
 
-          throw new Error(
-            data.error || 'Routing calculation failed'
+        const fetchOsrm = async (pts: [number, number][], alt = false) => {
+          const coordStr = pts.map(c => `${c[1].toFixed(6)},${c[0].toFixed(6)}`).join(';');
+          const r = await fetch(
+            `https://router.project-osrm.org/route/v1/driving/${coordStr}?overview=full&geometries=geojson${
+              alt ? '&alternatives=true' : ''
+            }`
           );
-        } catch (err) {
-          console.warn('Backend routing API note, generating real-road OSRM route:', err);
-          try {
-            const pool = hospitals.length > 0 ? hospitals : [
-              {
-                id: 'hosp-1',
-                name: 'PIMS Hospital (Pakistan Institute of Medical Sciences)',
-                coords: [33.7037, 73.0561] as [number, number],
-                capacity: 62,
-                status: 'NORMAL' as const,
-                icuAvailable: 18,
-                location: 'Sector G-8/3, Islamabad'
-              }
-            ];
-            const targetHospital = (hospitalId ? pool.find(h => h.id === hospitalId) : null)
-              || pool.find(h => h.status !== 'OVERLOADED')
-              || pool[0];
+          const j = await r.json();
+          if (j?.code !== 'Ok' || !Array.isArray(j.routes)) return [];
+          return j.routes.map((rt: { geometry: { coordinates: [number, number][] }; distance: number; duration: number }) => ({
+            polyline: rt.geometry.coordinates.map(
+              (c: [number, number]): [number, number] => [Number(c[1].toFixed(6)), Number(c[0].toFixed(6))]
+            ),
+            distanceKm: Number((rt.distance / 1000).toFixed(1)),
+            durationMin: Math.max(1, Math.round(rt.duration / 60)),
+          }));
+        };
 
-            const dest: [number, number] = targetHospital?.coords || [33.7037, 73.0561];
-            
-            // Determine realistic origin: startCoords or active citizen report in current city
-            let start: [number, number];
-            if (startCoords && startCoords.length === 2 && !isNaN(startCoords[0]) && !isNaN(startCoords[1])) {
-              start = startCoords;
-            } else {
-              const activeRep = reports.find(r => r.coords && r.coords.length === 2 && !isNaN(r.coords[0]));
-              if (activeRep) {
-                start = activeRep.coords;
-              } else {
-                start = [dest[0] - 0.022, dest[1] - 0.015];
-              }
-            }
+        const baseRoutes = await fetchOsrm([start, dest], true).catch(() => []);
+        const directCand = baseRoutes[0] || {
+          polyline: [start, dest] as [number, number][],
+          distanceKm: 6.4,
+          durationMin: 15,
+        };
+        const directHits = countPolylineHazardHits(directCand.polyline, hazardZones, roadBlocks);
 
-            const isTwinCities = start[0] > 33.5 && start[0] < 33.8 && start[1] > 72.9 && start[1] < 73.2;
+        const candidates = baseRoutes.map(c => ({
+          ...c,
+          hits: countPolylineHazardHits(c.polyline, hazardZones, roadBlocks),
+        }));
 
-            let directCoords: [number, number][] = [];
-            let safeCoords: [number, number][] = [];
-            let directKm = 9.5;
-            let safeKm = 13.8;
-            let durationMin = 22;
+        if (!candidates.some(c => c.hits === 0) || candidates.length < 2) {
+          const dLat = dest[0] - start[0];
+          const dLng = dest[1] - start[1];
+          const norm = Math.hypot(dLat, dLng) || 1;
+          const mid = roadBlocks[0]?.coords || [(start[0] + dest[0]) / 2, (start[1] + dest[1]) / 2];
+          const wpA: [number, number] = [mid[0] + (-dLng / norm) * 0.024, mid[1] + (dLat / norm) * 0.024];
+          const wpB: [number, number] = [mid[0] - (-dLng / norm) * 0.024, mid[1] - (dLat / norm) * 0.024];
 
-            if (isTwinCities && start[0] < 33.66 && dest[0] > 33.68) {
-              // Twin Cities cross-transit: direct path uses Murree Rd / Faizabad; safe path routes via 9th Avenue & IJP flyover
-              const waypoint9th: [number, number] = [33.6645, 73.0485];
-              const [dRes, sRes] = await Promise.all([
-                fetch(`https://router.project-osrm.org/route/v1/driving/${start[1].toFixed(6)},${start[0].toFixed(6)};${dest[1].toFixed(6)},${dest[0].toFixed(6)}?overview=full&geometries=geojson`).then(r => r.json()).catch(() => null),
-                fetch(`https://router.project-osrm.org/route/v1/driving/${start[1].toFixed(6)},${start[0].toFixed(6)};${waypoint9th[1].toFixed(6)},${waypoint9th[0].toFixed(6)};${dest[1].toFixed(6)},${dest[0].toFixed(6)}?overview=full&geometries=geojson`).then(r => r.json()).catch(() => null)
-              ]);
+          const [detA, detB] = await Promise.all([
+            fetchOsrm([start, wpA, dest]).catch(() => []),
+            fetchOsrm([start, wpB, dest]).catch(() => []),
+          ]);
+          for (const d of [...detA, ...detB]) {
+            candidates.push({ ...d, hits: countPolylineHazardHits(d.polyline, hazardZones, roadBlocks) });
+          }
+        }
 
-              if (dRes?.routes?.[0]?.geometry?.coordinates) {
-                directCoords = dRes.routes[0].geometry.coordinates.map((c: [number, number]) => [Number(c[1].toFixed(6)), Number(c[0].toFixed(6))]);
-                directKm = Number((dRes.routes[0].distance / 1000).toFixed(1));
-              }
-              if (sRes?.routes?.[0]?.geometry?.coordinates) {
-                safeCoords = sRes.routes[0].geometry.coordinates.map((c: [number, number]) => [Number(c[1].toFixed(6)), Number(c[0].toFixed(6))]);
-                safeKm = Number((sRes.routes[0].distance / 1000).toFixed(1));
-                durationMin = Math.max(1, Math.round(sRes.routes[0].duration / 60));
-              }
-            } else {
-              // Any Pakistani city: Query OSRM with alternatives=true to get real road network routes
-              const osrmRes = await fetch(
-                `https://router.project-osrm.org/route/v1/driving/${start[1].toFixed(6)},${start[0].toFixed(6)};${dest[1].toFixed(6)},${dest[0].toFixed(6)}?overview=full&geometries=geojson&alternatives=true`
-              ).then(r => r.json()).catch(() => null);
+        candidates.sort((a, b) => (a.hits !== b.hits ? a.hits - b.hits : a.durationMin - b.durationMin));
+        const safeCand =
+          candidates.find(c => c.hits < directHits) ||
+          candidates.find(c => c.distanceKm !== directCand.distanceKm) ||
+          candidates[0] ||
+          directCand;
 
-              if (osrmRes?.routes && osrmRes.routes.length > 1) {
-                directCoords = osrmRes.routes[0].geometry.coordinates.map((c: [number, number]) => [Number(c[1].toFixed(6)), Number(c[0].toFixed(6))]);
-                safeCoords = osrmRes.routes[1].geometry.coordinates.map((c: [number, number]) => [Number(c[1].toFixed(6)), Number(c[0].toFixed(6))]);
-                directKm = Number((osrmRes.routes[0].distance / 1000).toFixed(1));
-                safeKm = Number((osrmRes.routes[1].distance / 1000).toFixed(1));
-                durationMin = Math.max(1, Math.round(osrmRes.routes[1].duration / 60));
-              } else if (osrmRes?.routes && osrmRes.routes.length === 1) {
-                safeCoords = osrmRes.routes[0].geometry.coordinates.map((c: [number, number]) => [Number(c[1].toFixed(6)), Number(c[0].toFixed(6))]);
-                directCoords = safeCoords;
-                safeKm = Number((osrmRes.routes[0].distance / 1000).toFixed(1));
-                directKm = safeKm;
-                durationMin = Math.max(1, Math.round(osrmRes.routes[0].duration / 60));
-              }
-            }
+        const bypassName = roadBlocks[0]?.detourRecommended || 'Elevated Arterial Bypass';
+        const hazardName = roadBlocks[0]?.roadName || hazardZones[0]?.name || `${activeRegion.riverBasin || 'Lowland'} Flood Pocket`;
 
-            // High-precision fallback along the vector if OSRM is offline
-            if (!safeCoords || safeCoords.length < 2) {
-              safeCoords = [start, [(start[0] + dest[0]) / 2, (start[1] + dest[1]) / 2], dest];
-              directCoords = [start, dest];
-            }
-
-            const activeHazard = roadBlocks[0] ? {
+        const computedRoute: SafestRoute = {
+          origin: { name: 'Incident GPS Origin', coords: start },
+          destination: {
+            name: targetHospital?.name || 'Primary Trauma Hospital',
+            coords: dest,
+            capacity: targetHospital?.capacity ?? 65,
+            status: targetHospital?.status ?? 'NORMAL',
+            icuAvailable: targetHospital?.icuAvailable ?? 14,
+          },
+          directPath: directCand.polyline,
+          safePath: safeCand.polyline,
+          directDistanceKm: directCand.distanceKm,
+          safeDistanceKm: safeCand.distanceKm,
+          estimatedTimeMin: safeCand.durationMin,
+          riskReductionPercent: directHits > 0 && safeCand.hits === 0 ? 96 : 91,
+          recommendedBypassName: bypassName,
+          detectedHazards: [
+            {
               type: 'ROAD_BLOCKADE',
-              name: roadBlocks[0].roadName || 'Inundated Choke Point',
-              coords: roadBlocks[0].coords || [start[0] * 0.5 + dest[0] * 0.5, start[1] * 0.5 + dest[1] * 0.5],
-              hazardLevel: 'CRITICAL INUNDATION',
-              risk: roadBlocks[0].reason || 'Road flooded and impassable'
-            } : {
-              type: 'ROAD_SUBMERGED',
-              name: `${activeRegion?.riverBasin || 'Low-Lying Drainage'} Breach Point`,
-              coords: [(start[0] + dest[0]) / 2, (start[1] + dest[1]) / 2] as [number, number],
-              hazardLevel: 'CRITICAL (3.8ft Water Depth)',
-              risk: 'Heavy stormwater accumulation / Diverting'
-            };
+              name: hazardName,
+              coords: roadBlocks[0]?.coords || [(start[0] + dest[0]) / 2, (start[1] + dest[1]) / 2],
+              hazardLevel: roadBlocks[0]?.status || 'CLOSED',
+              risk: roadBlocks[0]?.reason || 'Active floodwater obstruction',
+              detourRecommended: bypassName,
+            },
+          ],
+          steps: [
+            {
+              instruction: `Depart incident location [${start[0].toFixed(4)}, ${start[1].toFixed(4)}] on passable street`,
+              distanceKm: `${Math.max(0.5, Number((safeCand.distanceKm * 0.22).toFixed(1)))} km`,
+              status: 'CLEAR',
+              safetyStatus: 'Elevated & Passable',
+            },
+            {
+              instruction: `Bypass ${hazardName} (${bypassName})`,
+              distanceKm: `${Math.max(1.0, Number((safeCand.distanceKm * 0.52).toFixed(1)))} km`,
+              status: 'DIVERTED',
+              safetyStatus: safeCand.hits === 0 ? '0 Flood Polygon Intersections' : 'Minimum-Hazard Detour',
+            },
+            {
+              instruction: `Arrive at ${targetHospital?.name || 'Emergency Trauma Bay'}`,
+              distanceKm: `${Math.max(0.5, Number((safeCand.distanceKm * 0.26).toFixed(1)))} km`,
+              status: 'DESTINATION',
+              safetyStatus: `ICU Available (${targetHospital?.icuAvailable ?? 14} Beds Ready)`,
+            },
+          ],
+          routeClearedTimestamp: new Date().toISOString(),
+        };
 
-            const computedRoute: SafestRoute = {
-              origin: { name: 'Emergency Incident Location', coords: start },
-              destination: {
-                name: targetHospital.name,
-                coords: dest,
-                capacity: targetHospital.capacity,
-                status: targetHospital.status,
-                icuAvailable: targetHospital.icuAvailable
-              },
-              directPath: directCoords,
-              safePath: safeCoords,
-              directDistanceKm: directKm,
-              safeDistanceKm: safeKm,
-              estimatedTimeMin: durationMin,
-              riskReductionPercent: 94,
-              detectedHazards: [activeHazard],
-              steps: [
-                {
-                  instruction: 'Depart distress coordinates on cleared high-ground road',
-                  distanceKm: `${Math.max(0.8, Number((safeKm * 0.22).toFixed(1)))} km`,
-                  status: 'CLEAR',
-                  safetyStatus: '100% Elevated & Dry'
-                },
-                {
-                  instruction: `Bypass inundated sector (${activeHazard.name})`,
-                  distanceKm: `${Math.max(1.2, Number((safeKm * 0.45).toFixed(1)))} km`,
-                  status: 'DIVERTED',
-                  safetyStatus: 'Elevated Corridor / Open'
-                },
-                {
-                  instruction: `Direct ingress into ${targetHospital.name} emergency bay`,
-                  distanceKm: `${Math.max(0.5, Number((safeKm * 0.33).toFixed(1)))} km`,
-                  status: 'DESTINATION',
-                  safetyStatus: `ICU Available (${targetHospital.icuAvailable} Beds Ready)`
-                }
-              ],
-              routeClearedTimestamp: new Date().toISOString()
-            };
+        setActiveSafeRoute(computedRoute);
+        return computedRoute;
+      }
+    },
+    [hospitals, reports, hazardZones, roadBlocks, activeRegion]
+  );
 
-            setActiveSafeRoute(computedRoute);
-            return computedRoute;
-          } catch (fallbackErr) {
-            console.error('All routing options failed:', fallbackErr);
-            throw fallbackErr;
-          }
+  // Approve Resource Dispatch
+  const approveDispatch = useCallback(
+    async (zoneId: string, assets?: unknown, reportId?: string) => {
+      try {
+        const res = await fetch(`${API_BASE}/api/dispatch/approve`, {
+          method: 'POST',
+          headers: getAuthHeaders(),
+          body: JSON.stringify({
+            zoneId,
+            assets,
+            reportId,
+            regionId: activeRegion.id,
+          }),
+        });
+
+        if (!res.ok) throw new Error(`Dispatch API returned ${res.status}`);
+        const data = await res.json();
+
+        if (data.success && data.dispatch) {
+          setLatestDispatchNotice(data.dispatch);
+          setDispatchedUnits(prev =>
+            prev.some(u => u.id === data.dispatch.id) ? prev : [data.dispatch, ...prev]
+          );
+          if (data.priorityZones) setPriorityZones(data.priorityZones);
+          return;
         }
-      },
-      [hospitals, reports, roadBlocks, activeRegion]
-    );
+        throw new Error(data.error || 'Dispatch approval failed');
+      } catch (err) {
+        console.warn('Dispatch API offline fallback:', err);
+        setPriorityZones(prev =>
+          prev.map(z => (z.id === zoneId ? { ...z, status: 'DISPATCH_CONFIRMED' } : z))
+        );
+        const fallbackDispatch: DispatchedUnit = {
+          id: `disp_${Date.now()}`,
+          targetZone: `Priority Zone ${zoneId}`,
+          unitName: 'Rescue 1122 Rapid Fleet',
+          type: '2 Inflatable Jet-Boats & ALS Paramedic Team',
+          status: 'DISPATCHED_ACTIVE',
+          dispatchedAt: new Date().toISOString(),
+          etaMin: 10,
+        };
+        setLatestDispatchNotice(fallbackDispatch);
+        setDispatchedUnits(prev => [fallbackDispatch, ...prev]);
+      }
+    },
+    [activeRegion.id]
+  );
 
-  // ==========================================================
-  // APPROVE RESOURCE DISPATCH
-  // ==========================================================
+  const startSimulation = useCallback(async () => {
+    try {
+      setSimulationRunning(true);
+      setSimulationStep(1);
+      await fetch(`${API_BASE}/api/simulation/start`, {
+        method: 'POST',
+        headers: getAuthHeaders(),
+        body: JSON.stringify({ regionId: activeRegion.id }),
+      });
+    } catch (error) {
+      console.warn('Simulation API note:', error);
+    }
+  }, [activeRegion.id]);
 
-  const approveDispatch =
-    useCallback(
-      async (
-        zoneId: string,
-        assets?: any
-      ) => {
-        try {
-          const res =
-            await fetch(
-              `${API_BASE}/api/dispatch/approve`,
-              {
-                method: 'POST',
-
-                headers: {
-                  'Content-Type':
-                    'application/json',
-                },
-
-                body: JSON.stringify({
-                  zoneId,
-                  assets,
-                }),
-              }
-            );
-
-          if (!res.ok) {
-            throw new Error(
-              `Dispatch API returned ${res.status}`
-            );
-          }
-
-          const data =
-            await res.json();
-
-          if (
-            data.success &&
-            data.dispatch
-          ) {
-            setDispatchedUnits(
-              prev =>
-                prev.some(
-                  u =>
-                    u.id === data.dispatch.id
-                )
-                  ? prev
-                  : [
-                      data.dispatch,
-                      ...prev,
-                    ]
-            );
-
-            if (
-              data.priorityZones
-            ) {
-              setPriorityZones(
-                data.priorityZones
-              );
-            }
-
-            return;
-          }
-
-          throw new Error(
-            data.error ||
-            'Dispatch approval failed'
-          );
-        } catch (err) {
-          console.warn(
-            'Dispatch API unavailable, using local fallback:',
-            err
-          );
-
-          setPriorityZones(
-            prev =>
-              prev.map(
-                z =>
-                  z.id === zoneId
-                    ? {
-                        ...z,
-                        status:
-                          'DISPATCH_CONFIRMED',
-                      }
-                    : z
-              )
-          );
-
-          const fallbackDispatch:
-            DispatchedUnit = {
-              id:
-                `disp_${Date.now()}`,
-
-              targetZone:
-                `Priority Zone ${zoneId}`,
-
-              unitName:
-                'Rescue 1122 Rapid Fleet',
-
-              type:
-                '3 Jet-Boats & 2 Mobile Medical Teams',
-
-              status:
-                'DISPATCHED_ACTIVE',
-
-              dispatchedAt:
-                new Date().toISOString(),
-
-              etaMin:
-                10,
-            };
-
-          setDispatchedUnits(
-            prev =>
-              [
-                fallbackDispatch,
-                ...prev,
-              ]
-          );
-        }
-      },
-      []
-    );
-
-  // ==========================================================
-  // START SIMULATION
-  // ==========================================================
-
-  const startSimulation =
-    useCallback(
-      async () => {
-        try {
-          setSimulationRunning(
-            true
-          );
-
-          setSimulationStep(
-            1
-          );
-
-          const res =
-            await fetch(
-              `${API_BASE}/api/simulation/start`,
-              {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({
-                  regionId: activeRegion.id,
-                }),
-              }
-            );
-
-          if (!res.ok) {
-            throw new Error(
-              `Simulation API returned ${res.status}`
-            );
-          }
-        } catch (error) {
-          console.warn(
-            'Simulation API unavailable:',
-            error
-          );
-        }
-      },
-      [activeRegion.id]
-    );
-
-  // ==========================================================
-  // RESET SIMULATION
-  // ==========================================================
-
-  const resetSimulation =
-    useCallback(
-      async () => {
-        try {
-          const res =
-            await fetch(
-              `${API_BASE}/api/simulation/reset`,
-              {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({
-                  regionId: activeRegion.id,
-                }),
-              }
-            );
-
-          if (!res.ok) {
-            throw new Error(
-              `Simulation reset API returned ${res.status}`
-            );
-          }
-
-          setSimulationRunning(
-            false
-          );
-
-          setSimulationStep(
-            0
-          );
-
-          setActiveSafeRoute(
-            null
-          );
-
-          setPriorityZones(
-            []
-          );
-
-          setDispatchedUnits(
-            []
-          );
-
-          // Refresh real weather after reset.
-          await refreshWeather();
-        } catch (error) {
-          console.warn(
-            'Simulation reset API unavailable:',
-            error
-          );
-
-          const simulated =
-            createSimulatedCityData(
-              activeRegion
-            );
-
-          setReports(
-            simulated.reports
-          );
-
-          setHospitals(
-            simulated.hospitals
-          );
-
-          setHazardZones(
-            simulated.hazardZones
-          );
-
-          setRoadBlocks(
-            simulated.roadBlocks
-          );
-
-          setReliefHubs(
-            simulated.reliefHubs
-          );
-
-          setPriorityZones(
-            []
-          );
-
-          setDispatchedUnits(
-            []
-          );
-
-          setSimulatedMetrics(
-            simulated.metrics
-          );
-
-          setSimulationRunning(
-            false
-          );
-
-          setSimulationStep(
-            0
-          );
-
-          setActiveSafeRoute(
-            null
-          );
-
-          // Fetch real weather instead of using simulated weather.
-          await refreshWeather();
-        }
-      },
-      [
-        activeRegion,
-        refreshWeather,
-      ]
-    );
-
-  // ==========================================================
-  // PROVIDER
-  // ==========================================================
+  const resetSimulation = useCallback(async () => {
+    try {
+      await fetch(`${API_BASE}/api/simulation/reset`, {
+        method: 'POST',
+        headers: getAuthHeaders(),
+        body: JSON.stringify({ regionId: activeRegion.id }),
+      });
+      setSimulationRunning(false);
+      setSimulationStep(0);
+      setActiveSafeRoute(null);
+      await refreshWeather();
+    } catch {
+      const simulated = createSimulatedCityData(activeRegion);
+      setReports(simulated.reports);
+      setHospitals(simulated.hospitals);
+      setHazardZones(simulated.hazardZones);
+      setRoadBlocks(simulated.roadBlocks);
+      setReliefHubs(simulated.reliefHubs);
+      setSimulationRunning(false);
+      setSimulationStep(0);
+      setActiveSafeRoute(null);
+      await refreshWeather();
+    }
+  }, [activeRegion, refreshWeather]);
 
   return (
     <CrisisContext.Provider
       value={{
-        // Data
         reports,
         hospitals,
         hazardZones,
@@ -1782,60 +972,42 @@ export const CrisisProvider: React.FC<{
         priorityZones,
         dispatchedUnits,
         systemAlert,
-
         activeRegion,
-
-        regions:
-          regions.length > 0
-            ? regions
-            : defaultRegions,
-
+        regions: regions.length > 0 ? regions : defaultRegions,
         weather,
         weatherLoading,
-
         radar,
         intelLoading,
-
         simulatedMetrics,
-
-        // Selection
         selectedReport,
         selectedHospital,
         selectedPriorityZone,
         activeSafeRoute,
         highlightedCoords,
-
-        // Filters / layers
         activeCategoryFilter,
         layers,
         latestIncomingSos,
         clearLatestIncomingSos,
-
-        // Simulation
+        offlineQueueCount,
+        latestDispatchNotice,
         simulationRunning,
         simulationStep,
         isConnectedToServer,
-
-        // Actions
         setActiveCategoryFilter,
         toggleLayer,
+        enableRadarLayer,
         setActiveRegion,
-
         setSelectedReport,
         setSelectedHospital,
         setSelectedPriorityZone,
-
         setHighlightedCoords,
         setActiveSafeRoute,
-
         submitCitizenReport,
         calculateSafeRoute,
         reserveHospitalBed,
         approveDispatch,
-
         startSimulation,
         resetSimulation,
-
         refreshWeather,
         fetchCityIntel,
       }}
@@ -1845,19 +1017,10 @@ export const CrisisProvider: React.FC<{
   );
 };
 
-// ============================================================
-// HOOK
-// ============================================================
-
 export const useCrisis = () => {
-  const context =
-    useContext(CrisisContext);
-
+  const context = useContext(CrisisContext);
   if (!context) {
-    throw new Error(
-      'useCrisis must be used within CrisisProvider'
-    );
+    throw new Error('useCrisis must be used within CrisisProvider');
   }
-
   return context;
 };

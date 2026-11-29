@@ -1,6 +1,5 @@
 // src/types.ts
-// Complete data models for CrisisMap application.
-// All optional UI-specific fields are included to match actual component usage.
+// Strict TypeScript data models for CrisisMap Pakistan (no wildcard [key: string]: any loopholes).
 
 export type ReportCategory =
   | 'RESCUE_NEEDED'
@@ -8,6 +7,7 @@ export type ReportCategory =
   | 'HOSPITAL_CAPACITY'
   | 'WATER_SHORTAGE'
   | 'POWER_OUTAGE'
+  | 'GENERAL_ALERT'
   | 'OTHER';
 
 export interface EmergencyReport {
@@ -24,24 +24,31 @@ export interface EmergencyReport {
   source?: string;
   lat?: number;
   lon?: number;
-  headcount?: number;
+  headcount: number;
   needs?: string[];
   languageDetected?: string;
-  // Optional UI / runtime fields
   timestamp?: string;
   status?: string;
   confidence?: number;
   dispatched?: boolean;
+  dispatchedUnitName?: string;
+  dispatchedEtaMin?: number;
+  callerPhone?: string;
   citizenName?: string;
   isLiveGps?: boolean;
   accuracyMeters?: number;
-  [key: string]: any;
+  imageAttached?: boolean;
+  visionAssessment?: unknown;
+  aiEngine?: string;
+  syncStatus?: 'SYNCED' | 'QUEUED_OFFLINE';
+  sourceUrl?: string;
 }
 
 export interface Hospital {
   id: string;
   name: string;
   location: string;
+  address?: string;
   coords: [number, number];
   totalBeds: number;
   occupiedBeds: number;
@@ -52,7 +59,7 @@ export interface Hospital {
   status: 'NORMAL' | 'OVERLOADED' | 'WARNING';
   acceptingEmergencies: boolean;
   phone: string;
-  [key: string]: any;
+  source?: string;
 }
 
 export interface HazardZone {
@@ -64,17 +71,19 @@ export interface HazardZone {
   status: string;
   polygon: [number, number][];
   description?: string;
-  [key: string]: any;
+  source?: string;
 }
 
 export interface RoadBlock {
   id: string;
+  roadName: string;
   coords: [number, number];
+  status: string;
+  reason: string;
+  clearingEta?: string;
+  detourRecommended: string;
   description?: string;
-  roadName?: string;
-  reason?: string;
-  detourRecommended?: string;
-  [key: string]: any;
+  source?: string;
 }
 
 export interface ReliefHub {
@@ -88,107 +97,99 @@ export interface ReliefHub {
   drinkingWaterLiters?: number;
   foodPackets?: number;
   rescueBoats?: number;
-  [key: string]: any;
+  source?: string;
 }
 
-// DispatchRecommendation used inside PriorityZone.recommendedDispatch
 export interface DispatchRecommendation {
   boats?: number;
   helicopters?: number;
   waterBowsersLiters?: number;
   medicalTeams?: number;
   emergencyRations?: number;
-  [key: string]: any;
+  unitName?: string;
+  type?: string;
 }
 
 export interface PriorityZone {
   id: string;
-  // These fields exist in legacy data as the *Count variant; make all optional
   name?: string;
   affectedPeople?: number;
   hospitalsOverloaded?: number;
   waterReported?: boolean;
-  roadAccessibility?: string;
-  // Optional UI / ranking fields
-  rank?: number;
-  zoneName?: string;
+  roadAccessibility: string;
+  rank: number;
+  zoneName: string;
   subDistricts?: string[];
-  centerCoords?: [number, number];
-  affectedPeopleCount?: number;
-  overloadedHospitalsCount?: number;
-  waterShortageReported?: boolean;
+  centerCoords: [number, number];
+  affectedPeopleCount: number;
+  overloadedHospitalsCount: number;
+  waterShortageReported: boolean;
   powerOutageReported?: boolean;
   accessibilityScore?: number;
-  urgencyScore?: number;
+  urgencyScore: number;
   riskLevel?: string;
   recommendedDispatch?: DispatchRecommendation;
-  status?: string;
+  status: string;
   keySummary?: string;
   actionPlan?: string[];
-  [key: string]: any;
 }
 
-// Named location used in SafestRoute origin/destination
 export interface RouteLocation {
   name: string;
   coords: [number, number];
   capacity?: number;
   status?: string;
   icuAvailable?: number;
-  [key: string]: any;
 }
 
-// A step in the turn-by-turn navigation
 export interface RouteStep {
   instruction: string;
   distanceKm: string;
   status: string;
   safetyStatus?: string;
-  [key: string]: any;
 }
 
-// A detected hazard along a route
 export interface DetectedHazard {
   type: string;
   name: string;
   coords: [number, number];
   hazardLevel?: string;
   risk?: string;
-  [key: string]: any;
+  detourRecommended?: string;
 }
 
 export interface SafestRoute {
   id?: string;
-  // Origin and destination are objects with a name + coords
   origin: RouteLocation;
   destination: RouteLocation;
-  // Path arrays (arrays of coordinate pairs)
-  directPath?: [number, number][];
-  safePath?: [number, number][];
+  directPath: [number, number][];
+  safePath: [number, number][];
   waypoints?: [number, number][];
-  // Distance / time metrics
   distanceMeters?: number;
   durationSeconds?: number;
-  directDistanceKm?: number;
-  safeDistanceKm?: number;
-  estimatedTimeMin?: number;
-  riskReductionPercent?: number;
-  // Detail arrays
-  steps?: RouteStep[];
-  detectedHazards?: DetectedHazard[];
+  directDistanceKm: number;
+  safeDistanceKm: number;
+  estimatedTimeMin: number;
+  riskReductionPercent: number;
+  directHazardHits?: number;
+  safeHazardHits?: number;
+  recommendedBypassName?: string;
+  steps: RouteStep[];
+  detectedHazards: DetectedHazard[];
   routeClearedTimestamp?: string;
-  [key: string]: any;
 }
 
 export interface DispatchedUnit {
   id: string;
   targetZone: string;
+  centerCoords?: [number, number] | null;
+  reportId?: string | null;
   unitName: string;
   type: string;
+  assetsAssigned?: DispatchRecommendation;
   status: string;
   dispatchedAt: string;
   etaMin: number;
-  [key: string]: any;
 }
 
 export interface SystemAlert {
@@ -197,7 +198,6 @@ export interface SystemAlert {
   severity: string;
   summary: string;
   timestamp: string;
-  [key: string]: any;
 }
 
 export interface Region {
@@ -206,10 +206,10 @@ export interface Region {
   center: [number, number];
   zoom: number;
   status: string;
+  description?: string;
   riverBasin?: string;
   sensorName?: string;
   dangerLimitFeet?: number;
-  [key: string]: any;
 }
 
 export interface LayerState {
@@ -219,6 +219,7 @@ export interface LayerState {
   reliefHubs: boolean;
   sosPins: boolean;
   safeRouteOverlay: boolean;
+  radarOverlay: boolean;
 }
 
 export interface WeatherData {
@@ -236,7 +237,6 @@ export interface WeatherData {
   flightFeasibility?: 'CLEAR' | 'CAUTION' | 'RESTRICTED';
   floodRiskLevel?: 'LOW' | 'MODERATE' | 'HIGH';
   riverDischargeM3s?: number;
-  [key: string]: any;
 }
 
 export interface RadarData {
@@ -244,8 +244,6 @@ export interface RadarData {
   frameTimestamp: number;
   fetchedAt: string;
 }
-
-export type AnyObject = Record<string, any>;
 
 export type AppRole = 'citizen' | 'commander';
 
