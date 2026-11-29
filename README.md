@@ -13,8 +13,8 @@
 [![Leaflet GIS](https://img.shields.io/badge/Leaflet_GIS-199900?style=for-the-badge&logo=leaflet&logoColor=white)](https://leafletjs.com/)
 [![Google Gemini](https://img.shields.io/badge/Google_Gemini-4285F4?style=for-the-badge&logo=googlegemini&logoColor=white)](https://aistudio.google.com/)
 [![Copernicus GloFAS](https://img.shields.io/badge/ESA_Copernicus_GloFAS-003399?style=for-the-badge&logo=european-space-agency&logoColor=white)](https://www.globalfloods.eu/)
-[![Vercel Deployment](https://img.shields.io/badge/Deployed_on_Vercel-000000?style=for-the-badge&logo=vercel&logoColor=white)](https://emergency-intelligence-platform-one.vercel.app/)
-[![Render Deployment](https://img.shields.io/badge/Deployed_on_Render-46E3B7?style=for-the-badge&logo=render&logoColor=black)](https://emergency-intelligence-platform.onrender.com)
+[![Vercel Deployment](https://img.shields.io/badge/Deployed_on_Vercel-000000?style=for-the-badge&logo=vercel&logoColor=white)](https://emergency-intelligence-platform.vercel.app/)
+[![API Gateway](https://img.shields.io/badge/API_Gateway-Vercel_Cloud-000000?style=for-the-badge&logo=vercel&logoColor=white)](https://crisismap-pakistan-api.vercel.app/)
 
 </div>
 
@@ -28,8 +28,8 @@
 
 | Component | Platform | Status | URL |
 | :--- | :--- | :--- | :--- |
-| **Frontend Web Application** | **Vercel** | [![Vercel](https://img.shields.io/badge/Vercel-Operational-black?logo=vercel)](https://emergency-intelligence-platform-one.vercel.app/) | [emergency-intelligence-platform-one.vercel.app](https://emergency-intelligence-platform-one.vercel.app/) |
-| **Backend REST & WebSocket API** | **Render** | [![Render](https://img.shields.io/badge/Render-Live-46E3B7?logo=render&logoColor=black)](https://emergency-intelligence-platform.onrender.com) | [emergency-intelligence-platform.onrender.com](https://emergency-intelligence-platform.onrender.com) |
+| **Frontend Web Application** | **Vercel** | [![Vercel](https://img.shields.io/badge/Vercel-Operational-black?logo=vercel)](https://emergency-intelligence-platform.vercel.app/) | [emergency-intelligence-platform.vercel.app](https://emergency-intelligence-platform.vercel.app/) |
+| **Backend REST & AI API** | **Vercel Cloud** | [![Vercel](https://img.shields.io/badge/Vercel_API-Live-black?logo=vercel)](https://crisismap-pakistan-api.vercel.app/) | [crisismap-pakistan-api.vercel.app](https://crisismap-pakistan-api.vercel.app/) |
 
 ---
 

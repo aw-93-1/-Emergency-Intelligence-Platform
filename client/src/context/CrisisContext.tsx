@@ -104,7 +104,7 @@ export const API_BASE =
   (typeof window !== 'undefined' &&
   (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
     ? 'http://localhost:3001'
-    : 'https://emergency-intelligence-platform.onrender.com');
+    : 'https://crisismap-pakistan-api.vercel.app');
 
 function getAuthHeaders(): Record<string, string> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
