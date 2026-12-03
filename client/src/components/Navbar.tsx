@@ -71,7 +71,7 @@ export const Navbar: React.FC<NavbarProps> = React.memo(({
             </span>
             {/* Live status dot */}
             <span className={`w-2 h-2 rounded-full shrink-0 ${isConnectedToServer ? 'bg-emerald-400 shadow-[0_0_8px_rgba(16,185,129,0.9)]' : 'bg-amber-400'}`} />
-            <span className="hidden 2xl:inline text-[11px] text-emerald-400 font-mono font-semibold">
+            <span className={`hidden 2xl:inline text-[11px] font-mono font-semibold ${isConnectedToServer ? 'text-emerald-400' : 'text-amber-400'}`}>
               {isConnectedToServer ? 'Live' : 'Offline'}
             </span>
           </div>

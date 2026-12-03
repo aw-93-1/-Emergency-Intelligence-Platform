@@ -517,23 +517,41 @@ export const CrisisProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setLayers(prev => ({ ...prev, radarOverlay: true }));
   }, []);
 
-  // Bi-directional Socket.IO Wire
+  // Bi-directional Socket.IO Wire + Cloud REST API Health Check
   useEffect(() => {
     let socket: Socket | null = null;
+    let isMounted = true;
+
+    const checkRestApiHealth = async () => {
+      try {
+        const res = await fetch(`${API_BASE}/api/qwen-chat/status`);
+        if (res.ok && isMounted) {
+          setIsConnectedToServer(true);
+          void flushOfflineSosQueue();
+        }
+      } catch {
+        if (isMounted && !socket?.connected) {
+          setIsConnectedToServer(false);
+        }
+      }
+    };
+
+    void checkRestApiHealth();
+    const healthInterval = setInterval(checkRestApiHealth, 30000);
 
     try {
       socket = io(API_BASE, {
-        reconnectionAttempts: 8,
+        reconnectionAttempts: 3,
         timeout: 4000,
       });
 
       socket.on('connect', () => {
-        setIsConnectedToServer(true);
+        if (isMounted) setIsConnectedToServer(true);
         void flushOfflineSosQueue();
       });
 
       socket.on('disconnect', () => {
-        setIsConnectedToServer(false);
+        void checkRestApiHealth();
       });
 
       socket.on('initial_state', data => {
@@ -598,6 +616,8 @@ export const CrisisProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
 
     return () => {
+      isMounted = false;
+      clearInterval(healthInterval);
       if (socket) socket.disconnect();
       setIsConnectedToServer(false);
     };
